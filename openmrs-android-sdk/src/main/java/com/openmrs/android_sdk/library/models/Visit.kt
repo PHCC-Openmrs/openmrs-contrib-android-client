@@ -58,6 +58,11 @@ class Visit : Resource() {
     @Expose
     var attributes: List<VisitAttribute>? = null
 
+    // The uuid this device chose for a visit recorded offline - see VisitEntity#getClientUuid.
+    // Deliberately not @Expose: it reaches the server only as the visit's uuid, set just for the
+    // create request, so that uuid being empty keeps meaning "not synced yet" everywhere else.
+    var clientUuid: String? = null
+
     fun isActiveVisit() = stopDatetime.isNullOrEmpty()
 
     /**

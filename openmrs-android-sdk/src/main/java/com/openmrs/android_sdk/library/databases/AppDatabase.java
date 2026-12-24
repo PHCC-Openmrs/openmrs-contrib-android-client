@@ -86,7 +86,7 @@ import com.openmrs.android_sdk.utilities.ApplicationConstants;
         VisitAttributeTypeEntity.class,
         DrugEntity.class,
         PrivilegeCacheEntity.class},
-        version = 13)
+        version = 14)
 @TypeConverters({StringListConverter.class, WorkflowConverter.class})
 public abstract class AppDatabase extends RoomDatabase {
 
@@ -260,6 +260,18 @@ public abstract class AppDatabase extends RoomDatabase {
     };
 
     /**
+     * Adds the uuid a device chooses for a visit recorded offline before sending it (see
+     * VisitEntity#getClientUuid). Purely additive: visits already on the device get one the first
+     * time they are synced.
+     */
+    private static final Migration MIGRATION_13_14 = new Migration(13, 14) {
+        @Override
+        public void migrate(SupportSQLiteDatabase database) {
+            database.execSQL("ALTER TABLE `visits` ADD COLUMN `client_uuid` TEXT");
+        }
+    };
+
+    /**
      * Gets database.
      *
      * @param context the context
@@ -273,7 +285,7 @@ public abstract class AppDatabase extends RoomDatabase {
                     INSTANCE = Room.databaseBuilder(context.getApplicationContext(),
                             AppDatabase.class, ApplicationConstants.DB_NAME)
                             .allowMainThreadQueries()
-                            .addMigrations(MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13)
+                            .addMigrations(MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14)
                             .fallbackToDestructiveMigration()
                             .build();
                 }

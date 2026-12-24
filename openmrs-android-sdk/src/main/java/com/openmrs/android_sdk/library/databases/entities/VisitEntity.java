@@ -39,6 +39,14 @@ public class VisitEntity extends Resource {
      */
     @ColumnInfo(name = "attributes")
     private String attributes;
+    /**
+     * The uuid this device chose for a visit recorded offline, before ever sending it. The visit
+     * is created on the server under this uuid, so a later sync can recognise its own visit there
+     * if the server saved it but the reply never reached the device. Kept apart from
+     * {@link #getUuid()}, whose being empty is what marks a visit as not yet synced.
+     */
+    @ColumnInfo(name = "client_uuid")
+    private String clientUuid;
 
     /**
      * Instantiates a new Visit entity.
@@ -125,6 +133,24 @@ public class VisitEntity extends Resource {
      */
     public String getAttributes() {
         return attributes;
+    }
+
+    /**
+     * Sets the uuid this device chose for the visit.
+     *
+     * @param clientUuid the client uuid
+     */
+    public void setClientUuid(String clientUuid) {
+        this.clientUuid = clientUuid;
+    }
+
+    /**
+     * Gets the uuid this device chose for the visit.
+     *
+     * @return the client uuid
+     */
+    public String getClientUuid() {
+        return clientUuid;
     }
 
     /**
