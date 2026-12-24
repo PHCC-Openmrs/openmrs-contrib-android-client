@@ -48,13 +48,18 @@ class PatientDashboardDetailsViewModelTest : ACUnitTestBaseRx() {
         assert(viewModel.result.value is Result.Success)
     }
 
+    /**
+     * A missing patient (e.g. auto-deleted after a full sync while the dashboard was open) is not
+     * reported by this tab: PatientDashboardActivity closes itself with its own message, and an
+     * error here showed a second toast alongside it.
+     */
     @Test
-    fun fetchPatientData_error() {
+    fun fetchPatientData_missingPatient_reportsNoError() {
         Mockito.`when`(patientDAO.findPatientByID(ID)).thenReturn(null)
 
         viewModel.fetchPatientData()
 
-        assert(viewModel.result.value is Result.Error)
+        assert(viewModel.result.value !is Result.Error)
     }
 
     companion object {

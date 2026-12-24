@@ -25,7 +25,9 @@ class PatientDashboardVitalsViewModel @Inject constructor(
 
     fun fetchLastVitals() {
         setLoading(PatientVitalsFetching)
-        val patient = patientDAO.findPatientByID(patientId)
+        // Null once auto-delete has removed the patient while this screen was open; the
+        // dashboard closes itself then.
+        val patient = patientDAO.findPatientByID(patientId) ?: return
         addSubscription(encounterDAO.getLastVitalsEncounter(patient.uuid)
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe(
@@ -38,7 +40,7 @@ class PatientDashboardVitalsViewModel @Inject constructor(
     fun fetchLastVitalsEncounter(): LiveData<Encounter> {
         setLoading()
         val liveData = MutableLiveData<Encounter>()
-        val patient = patientDAO.findPatientByID(patientId)
+        val patient = patientDAO.findPatientByID(patientId) ?: return liveData
         addSubscription(encounterDAO.getLastVitalsEncounter(patient.uuid)
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe { encounter -> liveData.value = encounter }
