@@ -724,5 +724,10 @@
     <string name="group_entry_summary_failed">لم يتم الحفظ (%1$d) - تحقق من أن لديهم زيارة نشطة: %2$s</string>
     <string name="patient_sync_failed">تعذرت مزامنة %1$d مريض. أولهم: %2$s - %3$s</string>
     <string name="patient_sync_failed_generic_reason">مشكلة في الخادم أو الشبكة. ستتم إعادة المحاولة عند المزامنة التالية.</string>
+    <string name="visit_sync_conflict">تعذرت مزامنة %1$d زيارة. أولها: %2$s - %3$s</string>
+    <string name="visit_sync_conflict_unreadable_start">تعذرت قراءة وقت بدء الزيارة.</string>
+    <string name="visit_sync_conflict_no_other_visit">يفيد الخادم بأنها تتداخل مع زيارة أخرى للمريض، لكن لم يتم العثور على أي زيارة في ذلك اليوم.</string>
+    <string name="visit_sync_conflict_no_room">تتداخل مع زيارة أخرى، ولا يوجد متسع لها قبل أول زيارة للمريض في ذلك اليوم.</string>
+    <string name="visit_sync_conflict_still_overlaps">لا تزال تتداخل مع زيارة أخرى للمريض بعد نقلها إلى ما قبل أول زيارة له في ذلك اليوم.</string>
     <string name="sync_completed_switched_offline">تمت مزامنة جميع البيانات. تم التحويل إلى وضع عدم الاتصال.</string>
 </resources>

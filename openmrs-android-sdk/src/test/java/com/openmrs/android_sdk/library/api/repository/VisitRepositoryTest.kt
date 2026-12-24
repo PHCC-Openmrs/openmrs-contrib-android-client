@@ -21,6 +21,14 @@ import com.openmrs.android_sdk.library.dao.ObservationRoomDAO
 import com.openmrs.android_sdk.library.dao.PatientRoomDAO
 import com.openmrs.android_sdk.library.dao.ProgramEnrollmentRoomDAO
 import com.openmrs.android_sdk.library.dao.VisitDAO
+import com.openmrs.android_sdk.library.dao.EncounterCreateRoomDAO
+import com.openmrs.android_sdk.library.databases.entities.LocationEntity
+import com.openmrs.android_sdk.library.models.Encountercreate
+import com.openmrs.android_sdk.library.models.Obscreate
+import com.openmrs.android_sdk.library.models.VisitType
+import com.openmrs.android_sdk.utilities.OfflineVisitTiming
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import com.openmrs.android_sdk.library.databases.AppDatabase
 import com.openmrs.android_sdk.library.models.Observation
 import com.openmrs.android_sdk.library.models.Patient
@@ -48,6 +56,7 @@ import okio.source
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -192,56 +201,250 @@ class VisitRepositoryTest {
     }
 
     /**
-     * Regression test for a patient merged into an existing server record mid-visit - e.g. a
-     * patient registered offline whose National ID matches, and gets auto-linked to, an existing
-     * server patient who already has an active visit there. syncStartedVisit's own create is then
-     * rejected, so it ends the stale active visit and retries - this asserts that recovery path
-     * also completes whatever program-enrollment episode that stale visit had open, the same way a
-     * normal endVisit() does, instead of silently leaving it without a completion date.
+     * A visit pushed the moment it is started, and rejected because the patient already has a
+     * visit on the server at that time, stays on the device - VisitService places it on the next
+     * sync. No other visit is touched: closing the web visit is what used to need queue privileges
+     * and leave visits that ended before they started.
      */
     @Test
-    fun `startVisit ends a stale active visit found after a duplicate-ID merge and completes its service enrollment`() {
-        // The patient already has an active visit on the server, so the first create is rejected.
-        mockWebServer.enqueue(MockResponse().setResponseCode(400).setBody("Bad Request"))
-        // That active visit, found by findExistingActiveVisit, carries its own open Service attribute.
-        enqueueMockResponse("mocked_responses/VisitRepository/ActiveVisitWithService-success.json")
-        // Ending it succeeds...
-        enqueueMockResponse("mocked_responses/VisitRepository/GetVisit.json")
-        // ...and the retried create succeeds.
-        enqueueMockResponse("mocked_responses/VisitRepository/GetVisit.json")
+    fun `startVisit leaves a rejected visit on the device and touches no other visit`() {
+        mockWebServer.enqueue(MockResponse().setResponseCode(400).setBody(OVERLAP_ERROR))
 
         visitRepository.restApi = visitApi
         visitRepository.locationDAO = mockk(relaxed = true)
         val visitDAO: VisitDAO = mockk(relaxed = true)
-        every { visitDAO.saveOrUpdate(any(), any()) } returns Observable.just(55L)
         every { visitDAO.saveNewVisitLocally(any(), any()) } returns Observable.just(55L)
         visitRepository.visitDAO = visitDAO
-
-        val programEnrollmentRepository: ProgramEnrollmentRepository = mockk(relaxed = true)
-        visitRepository.programEnrollmentRepository = programEnrollmentRepository
+        visitRepository.programEnrollmentRepository = mockk(relaxed = true)
 
         val patient: Patient = mockk(relaxed = true)
-        every { patient.uuid } returns "b-server-uuid"
         every { patient.isSynced } returns true
         mockkStatic(NetworkUtils::class)
         every { NetworkUtils.isOnline() } returns true
 
-        // Started offline a while before this reconnect, so ending the stale visit at "now" would
-        // still leave its date range overlapping this start time (see endExistingActiveVisit).
-        val newVisitStartDatetime = "2026-09-15T09:00:00.000+0530"
+        val visit = visitRepository.startVisit(patient, null, "2026-11-25T13:00:00.000+0200", emptyList()).toBlocking().first()
 
-        visitRepository.startVisit(patient, null, newVisitStartDatetime, emptyList()).toBlocking().first()
+        assertEquals(1, mockWebServer.requestCount)
+        assertNull(visit.uuid)
+        verify(exactly = 0) { visitDAO.saveOrUpdate(any(), any()) }
+    }
 
-        val completedVisit = slot<Visit>()
-        val completedStopDatetime = slot<String>()
-        verify { programEnrollmentRepository.completeEnrollmentsForVisit(capture(completedVisit), capture(completedStopDatetime)) }
+    @Test
+    fun `syncOfflineVisit with no overlap closes the visit at its form and ties the form to it`() {
+        enqueueMockResponse("mocked_responses/VisitRepository/GetVisit.json")
+        val setup = offlineVisitSetup(start = "2026-11-25T13:00:00.000+0200", formAt = "2026-11-25T13:10:00.000+0200",
+            obsAt = "2026-11-25T13:10:00.000")
 
-        assertEquals("b-server-uuid", completedVisit.captured.patient.uuid)
-        assertEquals(listOf("e5dc1d72-6f5e-4f1a-8a2b-8c8b1b5a0001"), completedVisit.captured.serviceProgramUuids())
+        val result = visitRepository.syncOfflineVisit(setup.visit, setup.patient)
 
-        val newVisitStartMillis = DateUtils.convertTime(newVisitStartDatetime, DateUtils.OPEN_MRS_REQUEST_FORMAT)!!
-        val stopMillis = DateUtils.convertTime(completedStopDatetime.captured, DateUtils.OPEN_MRS_REQUEST_FORMAT)
-        assertEquals(newVisitStartMillis - 60000, stopMillis)
+        assertEquals(OfflineVisitSyncResult.Status.SYNCED, result.status)
+        val sent = sentVisit()
+        assertEquals(millis("2026-11-25T13:00:00.000+0200"), millis(sent["startDatetime"].asString))
+        assertEquals(millis("2026-11-25T13:10:00.000+0200"), millis(sent["stopDatetime"].asString))
+
+        assertEquals("46fa593e-b656-484e-9095-517c4ae8f193", setup.form.visit)
+        assertEquals(millis("2026-11-25T13:10:00.000+0200"), millis(setup.form.encounterDatetime))
+        assertEquals("2026-11-25T13:10:00.000", setup.form.observations[0].obsDatetime)
+        verify { setup.encounterCreateRoomDAO.updateExistingEncounter(setup.form) }
+        verify { setup.enrollments.alignEnrollmentsWithVisit(7L, any(), any()) }
+    }
+
+    /**
+     * The server stores times to the second. A visit sent as ending at 11:24:41.470, the form's
+     * time, is stored as ending at 11:24:41, and the form at 11:24:41.470 was then rejected as
+     * being after the visit's end. Everything goes to the whole second.
+     */
+    @Test
+    fun `syncOfflineVisit sends the visit and its form to the whole second`() {
+        enqueueMockResponse("mocked_responses/VisitRepository/GetVisit.json")
+        val setup = offlineVisitSetup(start = "2026-12-24T11:24:20.631+0530", formAt = "2026-12-24T11:24:41.470+0530",
+            obsAt = "2026-12-24T11:24:41.471")
+
+        visitRepository.syncOfflineVisit(setup.visit, setup.patient)
+
+        val sent = sentVisit()
+        assertEquals(millis("2026-12-24T11:24:20.000+0530"), millis(sent["startDatetime"].asString))
+        assertEquals(millis("2026-12-24T11:24:41.000+0530"), millis(sent["stopDatetime"].asString))
+        assertEquals(millis("2026-12-24T11:24:41.000+0530"), millis(setup.form.encounterDatetime))
+    }
+
+    @Test
+    fun `syncOfflineVisit with no form closes the visit 30 minutes after it started`() {
+        enqueueMockResponse("mocked_responses/VisitRepository/GetVisit.json")
+        val setup = offlineVisitSetup(start = "2026-11-25T13:00:00.000+0200", formAt = null, obsAt = null)
+
+        visitRepository.syncOfflineVisit(setup.visit, setup.patient)
+
+        assertEquals(millis("2026-11-25T13:30:00.000+0200"), millis(sentVisit()["stopDatetime"].asString))
+    }
+
+    /**
+     * The example agreed with the clinic: web visits 9:00-9:20 (closed) and 11:00-open, mobile
+     * visit 13:00-13:30 recorded offline. It is saved as 8:29-8:59, and its form and enrollments
+     * move with it; the web visits are left alone.
+     */
+    @Test
+    fun `syncOfflineVisit moves an overlapping visit before the first visit of the day`() {
+        mockWebServer.enqueue(MockResponse().setResponseCode(400).setBody(OVERLAP_ERROR))
+        mockWebServer.enqueue(MockResponse().setResponseCode(200).setBody(serverVisits(
+            "2026-11-25T09:00:00.000+0200" to "2026-11-25T09:20:00.000+0200",
+            "2026-11-25T11:00:00.000+0200" to null
+        )))
+        enqueueMockResponse("mocked_responses/VisitRepository/GetVisit.json")
+        val setup = offlineVisitSetup(start = "2026-11-25T13:00:00.000+0200", formAt = "2026-11-25T13:30:00.000+0200",
+            obsAt = "2026-11-25T13:30:00.000")
+
+        val result = visitRepository.syncOfflineVisit(setup.visit, setup.patient)
+
+        assertEquals(OfflineVisitSyncResult.Status.MOVED, result.status)
+        assertEquals(3, mockWebServer.requestCount)
+        mockWebServer.takeRequest() // the rejected create
+        val lookup = mockWebServer.takeRequest()
+        assertEquals("GET", lookup.method)
+        val moved = sentVisit()
+        assertEquals(millis("2026-11-25T08:29:00.000+0200"), millis(moved["startDatetime"].asString))
+        assertEquals(millis("2026-11-25T08:59:00.000+0200"), millis(moved["stopDatetime"].asString))
+
+        assertEquals(millis("2026-11-25T08:59:00.000+0200"), millis(setup.form.encounterDatetime))
+        // obsDatetime is the device's local time with no offset; it moves by the same 4h31m.
+        assertEquals(
+            org.joda.time.LocalDateTime.parse("2026-11-25T13:30:00.000").minusMinutes(4 * 60 + 31).toString(),
+            setup.form.observations[0].obsDatetime
+        )
+        val enrolled = slot<String>()
+        val completed = slot<String>()
+        verify { setup.enrollments.alignEnrollmentsWithVisit(7L, capture(enrolled), capture(completed)) }
+        assertEquals(millis("2026-11-25T08:29:00.000+0200"), millis(enrolled.captured))
+        assertEquals(millis("2026-11-25T08:59:00.000+0200"), millis(completed.captured))
+    }
+
+    @Test
+    fun `syncOfflineVisit reports a conflict when the moved visit still overlaps`() {
+        mockWebServer.enqueue(MockResponse().setResponseCode(400).setBody(OVERLAP_ERROR))
+        mockWebServer.enqueue(MockResponse().setResponseCode(200).setBody(serverVisits(
+            "2026-11-25T11:00:00.000+0200" to null
+        )))
+        mockWebServer.enqueue(MockResponse().setResponseCode(400).setBody(OVERLAP_ERROR))
+        val setup = offlineVisitSetup(start = "2026-11-25T13:00:00.000+0200", formAt = null, obsAt = null)
+
+        val result = visitRepository.syncOfflineVisit(setup.visit, setup.patient)
+
+        assertEquals(OfflineVisitSyncResult.Status.CONFLICT, result.status)
+        assertEquals(OfflineVisitTiming.ConflictKind.STILL_OVERLAPS, result.conflictKind)
+        assertEquals(3, mockWebServer.requestCount)
+        verify(exactly = 0) { setup.visitDAO.saveOrUpdate(any(), any()) }
+    }
+
+    @Test
+    fun `syncOfflineVisit reports a conflict when there is no room before the first visit`() {
+        mockWebServer.enqueue(MockResponse().setResponseCode(400).setBody(OVERLAP_ERROR))
+        mockWebServer.enqueue(MockResponse().setResponseCode(200).setBody(serverVisits(
+            "2026-11-25T00:10:00.000+0200" to "2026-11-25T00:20:00.000+0200"
+        )))
+        val setup = offlineVisitSetup(start = "2026-11-25T13:00:00.000+0200", formAt = null, obsAt = null)
+
+        val result = visitRepository.syncOfflineVisit(setup.visit, setup.patient)
+
+        assertEquals(OfflineVisitTiming.ConflictKind.NO_ROOM_BEFORE_FIRST_VISIT, result.conflictKind)
+        assertEquals(2, mockWebServer.requestCount)
+    }
+
+    @Test
+    fun `syncOfflineVisit leaves the visit for the next sync on any other error`() {
+        mockWebServer.enqueue(MockResponse().setResponseCode(500).setBody("Internal Server Error"))
+        val setup = offlineVisitSetup(start = "2026-11-25T13:00:00.000+0200", formAt = null, obsAt = null)
+
+        val result = visitRepository.syncOfflineVisit(setup.visit, setup.patient)
+
+        assertEquals(OfflineVisitSyncResult.Status.PENDING, result.status)
+        assertEquals(1, mockWebServer.requestCount)
+    }
+
+    @Test
+    fun `a form belongs to the latest visit started before it was filled in`() {
+        val morning = Visit().apply { id = 1L; startDatetime = "2026-11-25T08:00:00.000+0200" }
+        val afternoon = Visit().apply { id = 2L; startDatetime = "2026-11-25T13:00:00.000+0200" }
+        val visits = listOf(afternoon, morning)
+
+        assertEquals(1L, VisitRepository.owningVisitId(millis("2026-11-25T09:00:00.000+0200"), visits))
+        assertEquals(2L, VisitRepository.owningVisitId(millis("2026-11-25T13:05:00.000+0200"), visits))
+        assertEquals(1L, VisitRepository.owningVisitId(millis("2026-11-25T07:00:00.000+0200"), visits))
+        assertEquals(2L, VisitRepository.owningVisitId(null, visits))
+    }
+
+    private class OfflineVisitSetup(
+        val visit: Visit,
+        val patient: Patient,
+        val form: Encountercreate,
+        val visitDAO: VisitDAO,
+        val encounterCreateRoomDAO: EncounterCreateRoomDAO,
+        val enrollments: ProgramEnrollmentRepository
+    )
+
+    /** A synced patient (local id 1) with one offline visit (local id 7) and, if [formAt], its form. */
+    private fun offlineVisitSetup(start: String, formAt: String?, obsAt: String?): OfflineVisitSetup {
+        visitRepository.restApi = visitApi
+        mockkStatic(NetworkUtils::class)
+        every { NetworkUtils.isOnline() } returns true
+
+        val patient: Patient = mockk(relaxed = true)
+        every { patient.id } returns 1L
+        every { patient.uuid } returns "patient-uuid"
+        every { patient.isSynced } returns true
+
+        val visit = Visit().apply {
+            id = 7L
+            startDatetime = start
+            this.patient = patient
+            location = LocationEntity("Deir Al-Balah PHCC").apply { uuid = "location-uuid" }
+            visitType = VisitType().apply { uuid = "visit-type-uuid" }
+        }
+
+        val visitDAO: VisitDAO = mockk(relaxed = true)
+        // A web visit downloaded after the patient was linked, started just before the form: it
+        // must not claim the form.
+        val downloadedWebVisit = Visit().apply {
+            id = 8L
+            uuid = "web-visit-uuid"
+            startDatetime = "2026-11-25T13:05:00.000+0200"
+        }
+        every { visitDAO.getVisitsByPatientID(1L) } returns Observable.just(listOf(downloadedWebVisit, visit))
+        every { visitDAO.saveOrUpdate(any(), any()) } returns Observable.just(7L)
+        visitRepository.visitDAO = visitDAO
+
+        val form = Encountercreate().apply {
+            id = 3L
+            patientId = 1L
+            encounterDatetime = formAt
+            observations = listOf(Obscreate().apply { concept = "concept-uuid"; value = "x"; obsDatetime = obsAt })
+        }
+        val encounterCreateRoomDAO: EncounterCreateRoomDAO = mockk(relaxed = true)
+        every { encounterCreateRoomDAO.getCreatedEncountersByPatientId(1L) } returns
+            if (formAt != null) listOf(form) else emptyList()
+        val db: AppDatabase = mockk(relaxed = true)
+        every { db.encounterCreateRoomDAO() } returns encounterCreateRoomDAO
+        visitRepository.db = db
+
+        val enrollments: ProgramEnrollmentRepository = mockk(relaxed = true)
+        visitRepository.programEnrollmentRepository = enrollments
+
+        return OfflineVisitSetup(visit, patient, form, visitDAO, encounterCreateRoomDAO, enrollments)
+    }
+
+    /** The body of the next visit create the server received. */
+    private fun sentVisit(): JsonObject {
+        var request = mockWebServer.takeRequest()
+        while (request.method != "POST") request = mockWebServer.takeRequest()
+        return JsonParser.parseString(request.body.readUtf8()).asJsonObject
+    }
+
+    private fun millis(dateTime: String?): Long? = DateUtils.convertTime(dateTime)
+
+    private fun serverVisits(vararg visits: Pair<String, String?>): String {
+        val results = visits.mapIndexed { index, (start, stop) ->
+            """{"uuid":"web-visit-$index","startDatetime":"$start","stopDatetime":${if (stop == null) "null" else "\"$stop\""}}"""
+        }
+        return """{"results":[${results.joinToString(",")}]}"""
     }
 
     fun `endVisit success return true`(){
@@ -365,5 +568,10 @@ class VisitRepositoryTest {
             mockResponse.setResponseCode(200)
             mockWebServer.enqueue(mockResponse)
         }
+    }
+
+    companion object {
+        /** How the server rejects a visit that overlaps another visit of the same patient. */
+        private const val OVERLAP_ERROR = "{\"error\":{\"message\":\"Invalid Submission\",\"code\":\"webservices.rest.error.invalid.submission\",\"globalErrors\":[],\"fieldErrors\":{\"startDatetime\":[{\"code\":\"Visit.visitCannotOverlapAnotherVisitOfTheSamePatient\",\"message\":\"This visit overlaps with another visit of the same patient.\"}]}}}"
     }
 }

@@ -18,6 +18,7 @@ import com.openmrs.android_sdk.library.models.ConceptClass
 import com.openmrs.android_sdk.library.models.Resource
 import com.openmrs.android_sdk.library.databases.entities.StandaloneEncounterEntity
 import com.openmrs.android_sdk.utilities.NetworkUtils
+import com.openmrs.android_sdk.utilities.OfflineVisitTiming
 import com.openmrs.android_sdk.utilities.SyncedPatientCleanupUtil
 import com.openmrs.android_sdk.utilities.execute
 import rx.Observable
@@ -46,17 +47,30 @@ class EncounterRepository @Inject constructor(
     fun saveEncounter(encounterCreate: Encountercreate): Observable<ResultType> {
         return AppDatabaseHelper.createObservableIO(Callable {
             val patient = PatientDAO().findPatientByID(encounterCreate.patientId)
-            val activeVisit = VisitDAO().getActiveVisitByPatientId(encounterCreate.patientId!!).execute()
-            if (patient == null || activeVisit == null || encounterCreate.synced) {
+            // A form already tied to its visit goes to that visit. VisitService does this when it
+            // syncs an offline visit: the visit is closed as it syncs, so it is no longer the
+            // patient's active visit by the time this form is sent. Any other form belongs to the
+            // visit active now.
+            val linkedVisitUuid = encounterCreate.visit?.takeIf { it.isNotEmpty() }
+            val encounterVisit = if (linkedVisitUuid != null) {
+                VisitDAO().getVisitByUuid(linkedVisitUuid).execute()
+            } else {
+                VisitDAO().getActiveVisitByPatientId(encounterCreate.patientId!!).execute()
+            }
+            if (patient == null || (encounterVisit == null && linkedVisitUuid == null) || encounterCreate.synced) {
                 return@Callable ResultType.EncounterSubmissionError
             }
+            val visitUuid = linkedVisitUuid ?: encounterVisit?.uuid
 
             // Both refreshed from the current DB state on every attempt (not just set once at
             // form-fill time): if the form was filled before its patient/visit had synced, the
             // stored uuids here would otherwise still be blank on a later retry, and the server
             // rejects an encounter missing either one.
             encounterCreate.patient = patient.uuid
-            encounterCreate.visit = activeVisit.uuid
+            encounterCreate.visit = visitUuid
+            // To the whole second, as the server stores its visit's times: with milliseconds, a
+            // form timed at the very end of its visit is rejected as being after it.
+            encounterCreate.encounterDatetime = OfflineVisitTiming.toWholeSecond(encounterCreate.encounterDatetime)
             if (encounterCreate.location == null) {
                 encounterCreate.location = OpenmrsAndroid.getLocation()
             }
@@ -70,7 +84,7 @@ class EncounterRepository @Inject constructor(
             // is null, and submitting the encounter now would send a null visit reference to the
             // server. Fall through to the local-queue branch instead; VisitService will give the
             // visit a uuid once it syncs, and this encounter will be retried by EncounterService.
-            if (patient.isSynced && NetworkUtils.isOnline() && !activeVisit.uuid.isNullOrEmpty()) {
+            if (patient.isSynced && NetworkUtils.isOnline() && !visitUuid.isNullOrEmpty()) {
                 restApi.createEncounter(encounterCreate).execute().run {
                     if (isSuccessful) {
                         val encounter: Encounter = body()!!
@@ -134,7 +148,7 @@ class EncounterRepository @Inject constructor(
                         }
 
                         // Save the returned encounter locally so it shows up in dashboard tabs instantly
-                        encounterDAO.saveEncounter(encounter, activeVisit.id)
+                        if (encounterVisit != null) encounterDAO.saveEncounter(encounter, encounterVisit.id)
 
                         updateEncounterCreate(encounterCreate.apply { synced = true }).execute()
 

@@ -773,5 +773,10 @@
     <string name="group_entry_summary_failed">Not saved (%1$d) - check they still have an active visit: %2$s</string>
     <string name="patient_sync_failed">%1$d patient(s) could not be synced. First: %2$s - %3$s</string>
     <string name="patient_sync_failed_generic_reason">a server or network problem. It will be retried on the next sync.</string>
+    <string name="visit_sync_conflict">%1$d visit(s) could not be synced. First: %2$s - %3$s</string>
+    <string name="visit_sync_conflict_unreadable_start">its start time could not be read.</string>
+    <string name="visit_sync_conflict_no_other_visit">the server says it overlaps another visit of the patient, but none was found that day.</string>
+    <string name="visit_sync_conflict_no_room">it overlaps another visit, and there is no room for it before the patient\'s first visit of that day.</string>
+    <string name="visit_sync_conflict_still_overlaps">it still overlaps another visit of the patient after being moved before their first visit of the day.</string>
     <string name="sync_completed_switched_offline">All data synced. Switched to offline mode.</string>
 </resources>

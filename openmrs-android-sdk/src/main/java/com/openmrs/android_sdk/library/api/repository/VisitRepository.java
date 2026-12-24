@@ -37,6 +37,8 @@ import com.openmrs.android_sdk.library.dao.VisitDAO;
 import com.openmrs.android_sdk.library.databases.AppDatabaseHelper;
 import com.openmrs.android_sdk.library.databases.entities.LocationEntity;
 import com.openmrs.android_sdk.library.models.Encounter;
+import com.openmrs.android_sdk.library.models.Encountercreate;
+import com.openmrs.android_sdk.library.models.Obscreate;
 import com.openmrs.android_sdk.library.models.Patient;
 import com.openmrs.android_sdk.library.models.Results;
 import com.openmrs.android_sdk.library.models.Visit;
@@ -45,6 +47,7 @@ import com.openmrs.android_sdk.library.models.VisitType;
 import com.openmrs.android_sdk.utilities.ApplicationConstants;
 import com.openmrs.android_sdk.utilities.DateUtils;
 import com.openmrs.android_sdk.utilities.NetworkUtils;
+import com.openmrs.android_sdk.utilities.OfflineVisitTiming;
 import com.openmrs.android_sdk.utilities.SyncedPatientCleanupUtil;
 
 
@@ -224,13 +227,6 @@ public class VisitRepository extends BaseRepository {
      * failure: the visit has already ended, and an enrollment left open is retried on the next
      * sync pass, whereas a thrown exception here would report the whole end-visit as failed.
      *
-     * <p>Shared by {@link #endVisit} and {@link #endExistingActiveVisit} - the latter ends a
-     * visit this device never locally tracked (another patient's stale active visit, found during
-     * a duplicate-identifier merge), so it has no local enrolment row to complete by id and always
-     * falls through to {@link ProgramEnrollmentRepository#completeEnrollmentsForVisit}'s
-     * read-the-visit's-Service-attribute fallback - exactly what the web client's `visit-ended`
-     * listener does for a visit it didn't start either.
-     *
      * @param visit        the visit that has just ended
      * @param stopDatetime when it ended
      */
@@ -340,11 +336,13 @@ public class VisitRepository extends BaseRepository {
     }
 
     /**
-     * Pushes a visit that already exists locally (started offline, or before its patient was
-     * synced) to the server, and updates the local record on success. Safe to call repeatedly -
-     * e.g. by {@code VisitService} on every reconnect - until it succeeds: if we're offline, or
-     * the patient still has no server uuid to attach the visit to, the visit is returned
-     * unchanged rather than failing, so it stays queued for the next attempt.
+     * Pushes a visit the moment it is started, when the device happens to be online. The visit is
+     * created open, as on the web.
+     *
+     * <p>Never touches any other visit on the server. If the server rejects this one - most often
+     * because the patient already has a visit there at the same time - it simply stays on the
+     * device, and {@code VisitService} pushes it on the next sync through
+     * {@link #syncOfflineVisit}, which closes it and moves it out of the way.
      *
      * @param visit   a visit already saved locally (has a local id)
      * @param patient the visit's patient - the visit is only pushed once this has a server uuid
@@ -356,64 +354,13 @@ public class VisitRepository extends BaseRepository {
         }
         try {
             visit.setPatient(patient);
-
-            // AppDatabaseHelper#convert(VisitEntity) reconstructs visitType.uuid from the local
-            // "visit_type" column, but that column only ever stores the visit type's *display*
-            // text (see convert(Visit): VisitEntity) - so a visit reloaded from the local DB (as
-            // happens here on every retry) never actually carries a real visit type uuid. Re-derive
-            // it from the app's configured visit type rather than trust the reloaded value.
-            if (visit.getVisitType() == null || visit.getVisitType().getUuid() == null
-                    || visit.getVisitType().getUuid().isEmpty()) {
-                VisitType visitType = new VisitType();
-                visitType.setUuid(OpenmrsAndroid.getVisitTypeUUID());
-                visit.setVisitType(visitType);
-            }
+            ensureVisitType(visit);
 
             Response<Visit> response = restApi.startVisit(visit).execute();
             if (response.isSuccessful() && response.body() != null) {
-                Visit syncedVisit = response.body();
-                syncedVisit.setId(visit.getId());
-                // The response is returned in whatever representation the server defaults to, which
-                // need not include the attributes we just sent. Keep the ones we know about rather
-                // than let a thinner response blank them out locally - ending the visit reads its
-                // services back from here.
-                if (syncedVisit.getAttributes() == null || syncedVisit.getAttributes().isEmpty()) {
-                    syncedVisit.setAttributes(visit.getAttributes());
-                }
-                visitDAO.saveOrUpdate(syncedVisit, patient.getId()).toBlocking().first();
-                SyncedPatientCleanupUtil.checkAndCleanupIfFullySynced(patient.getId());
-                return syncedVisit;
-            } else {
-                getLogger().e("Error starting a visit: " + describeError(response));
-
-                // The patient may already have an active visit on the server - most commonly
-                // right after a duplicate-identifier patient merge (see
-                // PatientRepository#syncPatient) links this local patient to an existing server
-                // patient who already had an ongoing visit there, which the server then refuses
-                // to duplicate. Rather than parsing server-specific error text (which varies
-                // across OpenMRS versions/modules), check directly whether the patient already
-                // has an active visit - if so, treat it as stale (this workflow has no legitimate
-                // way to have started a second, genuinely concurrent visit), end it, and retry
-                // creating the locally-queued visit fresh. A harmless no-op for any other kind of
-                // failure (nothing found, falls through unchanged below, exactly as before this
-                // check existed).
-                Visit existingActiveVisit = findExistingActiveVisit(patient);
-                if (existingActiveVisit != null && endExistingActiveVisit(existingActiveVisit, visit.getStartDatetime(), patient)) {
-                    Response<Visit> retryResponse = restApi.startVisit(visit).execute();
-                    if (retryResponse.isSuccessful() && retryResponse.body() != null) {
-                        Visit syncedVisit = retryResponse.body();
-                        syncedVisit.setId(visit.getId());
-                        if (syncedVisit.getAttributes() == null || syncedVisit.getAttributes().isEmpty()) {
-                            syncedVisit.setAttributes(visit.getAttributes());
-                        }
-                        visitDAO.saveOrUpdate(syncedVisit, patient.getId()).toBlocking().first();
-                        SyncedPatientCleanupUtil.checkAndCleanupIfFullySynced(patient.getId());
-                        return syncedVisit;
-                    } else {
-                        getLogger().e("Error starting a visit even after ending the existing active one: " + describeError(retryResponse));
-                    }
-                }
+                return saveSyncedVisit(response.body(), visit, patient);
             }
+            getLogger().e("Error starting a visit, it will be pushed on the next sync: " + readError(response));
         } catch (Exception e) {
             getLogger().e("Error starting a visit, will retry when back online: " + e.getMessage());
         }
@@ -421,90 +368,276 @@ public class VisitRepository extends BaseRepository {
     }
 
     /**
+     * Pushes a visit recorded offline. The app is used offline, and records only the Health
+     * Promotion form; everything else happens on the web. So when the visit is synced:
+     *
+     * <ol>
+     *   <li>It is closed at the time its form was submitted, or 30 minutes after it started if it
+     *       has no form (see {@link OfflineVisitTiming#stopTime}), and sent with those times.</li>
+     *   <li>If the server rejects it because it overlaps another visit of the patient - one started
+     *       on the web - it is moved to end a minute before the patient's first visit of that day,
+     *       keeping its real duration, and sent again. Its forms' encounter and observation times,
+     *       and its service enrollments' dates, move by the same amount. What the user typed into
+     *       the form (e.g. a session date) is left as it is.</li>
+     *   <li>If it still overlaps, or there is no room for it that day, it is left on the device and
+     *       reported as a conflict.</li>
+     * </ol>
+     *
+     * <p>No visit on the server is ever closed or edited here. An earlier version closed the
+     * patient's web visit to make room, which needed queue privileges, could not work for a web
+     * visit started after the mobile one, and on a rejected request the server still saved part of
+     * the change, leaving visits that ended before they started.
+     *
+     * @param visit   a visit saved locally that the server does not have yet
+     * @param patient the visit's patient
+     * @return what happened; the visit is updated locally when it reached the server
+     */
+    public OfflineVisitSyncResult syncOfflineVisit(final Visit visit, final Patient patient) {
+        if (!NetworkUtils.isOnline() || !patient.isSynced()) {
+            return OfflineVisitSyncResult.pending(null);
+        }
+        try {
+            visit.setPatient(patient);
+            ensureVisitType(visit);
+
+            Long parsedStartMs = DateUtils.convertTime(visit.getStartDatetime());
+            if (parsedStartMs == null) {
+                return OfflineVisitSyncResult.conflict(OfflineVisitTiming.ConflictKind.UNREADABLE_START, visit.getStartDatetime());
+            }
+            // Every time to the whole second, as the server stores them - see toWholeSecond.
+            long startMs = OfflineVisitTiming.toWholeSecond(parsedStartMs);
+            List<Encountercreate> forms = queuedFormsOfVisit(visit, patient);
+            long stopMs = OfflineVisitTiming.stopTime(startMs, latestFormTime(forms),
+                    OfflineVisitTiming.toWholeSecond(System.currentTimeMillis()));
+
+            Response<Visit> response = postClosedVisit(visit, startMs, stopMs);
+            if (response.isSuccessful() && response.body() != null) {
+                finishOfflineVisit(response.body(), visit, patient, forms, startMs, stopMs, 0);
+                return OfflineVisitSyncResult.synced();
+            }
+            String error = readError(response);
+            if (!isOverlapError(error)) {
+                getLogger().e("Error syncing a visit, will retry on the next sync: " + error);
+                return OfflineVisitSyncResult.pending(error);
+            }
+
+            OfflineVisitTiming.Placement placement = OfflineVisitTiming.placeBeforeFirstVisit(
+                    startMs, stopMs, fetchServerVisits(patient), OfflineVisitTiming.clinicTimeZone());
+            if (placement instanceof OfflineVisitTiming.Placement.Conflict) {
+                OfflineVisitTiming.ConflictKind kind = ((OfflineVisitTiming.Placement.Conflict) placement).getKind();
+                getLogger().e("Visit " + visit.getId() + " overlaps another visit and cannot be moved: " + kind);
+                return OfflineVisitSyncResult.conflict(kind, error);
+            }
+            OfflineVisitTiming.Placement.Moved moved = (OfflineVisitTiming.Placement.Moved) placement;
+
+            Response<Visit> retry = postClosedVisit(visit, moved.getStartMs(), moved.getStopMs());
+            if (retry.isSuccessful() && retry.body() != null) {
+                getLogger().i("Visit " + visit.getId() + " overlapped another visit of the patient; moved to "
+                        + formatTime(moved.getStartMs()) + " - " + formatTime(moved.getStopMs()));
+                finishOfflineVisit(retry.body(), visit, patient, forms,
+                        moved.getStartMs(), moved.getStopMs(), moved.getShiftMs());
+                return OfflineVisitSyncResult.moved();
+            }
+            String retryError = readError(retry);
+            if (isOverlapError(retryError)) {
+                // Most likely a visit was started on the web between the lookup and this retry.
+                getLogger().e("Visit " + visit.getId() + " still overlaps after being moved: " + retryError);
+                return OfflineVisitSyncResult.conflict(OfflineVisitTiming.ConflictKind.STILL_OVERLAPS, retryError);
+            }
+            getLogger().e("Error syncing a moved visit, will retry on the next sync: " + retryError);
+            return OfflineVisitSyncResult.pending(retryError);
+        } catch (Exception e) {
+            getLogger().e("Error syncing a visit, will retry when back online: " + e.getMessage());
+            return OfflineVisitSyncResult.pending(e.getMessage());
+        }
+    }
+
+    /**
+     * A visit reloaded from the local DB never carries a real visit type uuid - the "visit_type"
+     * column stores only its display text (see AppDatabaseHelper#convert(Visit)) - so use the
+     * app's configured visit type rather than trust the reloaded value.
+     */
+    private void ensureVisitType(Visit visit) {
+        if (visit.getVisitType() == null || visit.getVisitType().getUuid() == null
+                || visit.getVisitType().getUuid().isEmpty()) {
+            VisitType visitType = new VisitType();
+            visitType.setUuid(OpenmrsAndroid.getVisitTypeUUID());
+            visit.setVisitType(visitType);
+        }
+    }
+
+    private Response<Visit> postClosedVisit(Visit visit, long startMs, long stopMs) throws IOException {
+        visit.setStartDatetime(formatTime(startMs));
+        visit.setStopDatetime(formatTime(stopMs));
+        return restApi.startVisit(visit).execute();
+    }
+
+    /**
+     * Saves the server's copy of a visit over the local one. The response comes in whatever
+     * representation the server defaults to, which need not include the attributes just sent;
+     * keep the ones we know about rather than let a thinner response blank them out locally.
+     */
+    private Visit saveSyncedVisit(Visit syncedVisit, Visit localVisit, Patient patient) {
+        syncedVisit.setId(localVisit.getId());
+        if (syncedVisit.getAttributes() == null || syncedVisit.getAttributes().isEmpty()) {
+            syncedVisit.setAttributes(localVisit.getAttributes());
+        }
+        visitDAO.saveOrUpdate(syncedVisit, patient.getId()).toBlocking().first();
+        SyncedPatientCleanupUtil.checkAndCleanupIfFullySynced(patient.getId());
+        return syncedVisit;
+    }
+
+    /**
+     * Ties up a visit that has just reached the server: points its queued forms at it, moving their
+     * times by {@code shiftMs} when the visit was moved, gives its service enrollments the visit's
+     * final start and end, then saves the visit locally. The forms and enrollments themselves are
+     * pushed by the services that run after VisitService.
+     */
+    private void finishOfflineVisit(Visit syncedVisit, Visit localVisit, Patient patient,
+                                    List<Encountercreate> forms, long startMs, long stopMs, long shiftMs) {
+        for (Encountercreate form : forms) {
+            form.setVisit(syncedVisit.getUuid());
+            // The server rejects an encounter dated outside its visit, so keep each one inside it.
+            // A form saved without a time (older versions) gets the visit's end.
+            Long formMs = DateUtils.convertTime(form.getEncounterDatetime());
+            long newFormMs = formMs == null ? stopMs : OfflineVisitTiming.toWholeSecond(formMs) + shiftMs;
+            newFormMs = Math.max(startMs, Math.min(stopMs, newFormMs));
+            form.setEncounterDatetime(formatTime(newFormMs));
+            if (shiftMs != 0 && form.getObservations() != null) {
+                for (Obscreate obs : form.getObservations()) {
+                    obs.setObsDatetime(OfflineVisitTiming.shiftLocalDateTime(obs.getObsDatetime(), shiftMs));
+                }
+            }
+            db.encounterCreateRoomDAO().updateExistingEncounter(form);
+        }
+        if (localVisit.getId() != null) {
+            programEnrollmentRepository.alignEnrollmentsWithVisit(
+                    localVisit.getId(), formatTime(startMs), formatTime(stopMs));
+        }
+        saveSyncedVisit(syncedVisit, localVisit, patient);
+    }
+
+    /**
+     * The patient's queued forms that were filled in during this visit: each unsent form belongs
+     * to the latest of the patient's not-yet-synced visits that had started by the time it was
+     * filled in.
+     *
+     * <p>Only visits the server does not have yet are candidates. A form with no visit uuid was
+     * filled in during such a visit (one already on the server would have given it its uuid), and
+     * the patient's web visits, downloaded once the patient was linked by National ID, must not
+     * claim it.
+     */
+    private List<Encountercreate> queuedFormsOfVisit(Visit visit, Patient patient) {
+        List<Encountercreate> forms = new ArrayList<>();
+        if (visit.getId() == null || patient.getId() == null) {
+            return forms;
+        }
+        List<Visit> patientVisits = new ArrayList<>();
+        for (Visit candidate : visitDAO.getVisitsByPatientID(patient.getId()).toBlocking().first()) {
+            if (candidate.getUuid() == null || candidate.getUuid().isEmpty()) {
+                patientVisits.add(candidate);
+            }
+        }
+        for (Encountercreate form : db.encounterCreateRoomDAO().getCreatedEncountersByPatientId(patient.getId())) {
+            if (form.getSynced() || (form.getVisit() != null && !form.getVisit().isEmpty())) {
+                continue;
+            }
+            Long owner = owningVisitId(DateUtils.convertTime(form.getEncounterDatetime()), patientVisits);
+            if (visit.getId().equals(owner)) {
+                forms.add(form);
+            }
+        }
+        return forms;
+    }
+
+    /**
+     * The local id of the visit a form filled in at {@code formMs} belongs to: the latest visit
+     * started by then; the earliest visit if none had (a clock that moved backwards); the latest
+     * visit if the form has no time.
+     */
+    static Long owningVisitId(Long formMs, List<Visit> visits) {
+        Visit owner = null;
+        Long ownerStart = null;
+        Visit earliest = null;
+        Long earliestStart = null;
+        Visit latest = null;
+        Long latestStart = null;
+        for (Visit candidate : visits) {
+            Long start = DateUtils.convertTime(candidate.getStartDatetime());
+            if (start == null) continue;
+            if (earliestStart == null || start < earliestStart) {
+                earliest = candidate;
+                earliestStart = start;
+            }
+            if (latestStart == null || start > latestStart) {
+                latest = candidate;
+                latestStart = start;
+            }
+            if (formMs != null && start <= formMs && (ownerStart == null || start > ownerStart)) {
+                owner = candidate;
+                ownerStart = start;
+            }
+        }
+        Visit chosen = formMs == null ? latest : (owner != null ? owner : earliest);
+        return chosen == null ? null : chosen.getId();
+    }
+
+    private static Long latestFormTime(List<Encountercreate> forms) {
+        Long latest = null;
+        for (Encountercreate form : forms) {
+            Long formMs = DateUtils.convertTime(form.getEncounterDatetime());
+            if (formMs != null) {
+                formMs = OfflineVisitTiming.toWholeSecond(formMs);
+            }
+            if (formMs != null && (latest == null || formMs > latest)) {
+                latest = formMs;
+            }
+        }
+        return latest;
+    }
+
+    /** All of the patient's visits on the server, ended ones included, as start/stop times. */
+    private List<OfflineVisitTiming.ServerVisit> fetchServerVisits(Patient patient) throws IOException {
+        Response<Results<Visit>> response = restApi.findAllVisitsByPatientUuid(
+                patient.getUuid(), "custom:(uuid,startDatetime,stopDatetime)").execute();
+        if (!response.isSuccessful() || response.body() == null) {
+            throw new IOException("Could not fetch the patient's visits: " + response.message());
+        }
+        List<OfflineVisitTiming.ServerVisit> visits = new ArrayList<>();
+        for (Visit serverVisit : response.body().getResults()) {
+            Long start = DateUtils.convertTime(serverVisit.getStartDatetime());
+            if (start != null) {
+                visits.add(new OfflineVisitTiming.ServerVisit(start, DateUtils.convertTime(serverVisit.getStopDatetime())));
+            }
+        }
+        return visits;
+    }
+
+    /**
+     * The server's validation code for a visit that overlaps another visit of the same patient. A
+     * stable message key, not display text, so it does not change with the server's language.
+     */
+    private static final String OVERLAP_ERROR_CODE = "visitCannotOverlapAnotherVisitOfTheSamePatient";
+
+    private static boolean isOverlapError(String error) {
+        return error != null && error.contains(OVERLAP_ERROR_CODE);
+    }
+
+    private static String formatTime(long timeMs) {
+        return convertTime(timeMs, OPEN_MRS_REQUEST_FORMAT);
+    }
+
+    /**
      * Builds a diagnosable message from a failed response - {@code Response#message()} alone is
      * only the generic HTTP status line (e.g. "Bad Request"), not the server's actual reason.
      */
-    private String describeError(Response<?> response) {
+    private String readError(Response<?> response) {
         try {
             String body = response.errorBody() != null ? response.errorBody().string() : null;
             return (body != null && !body.isEmpty()) ? body : response.message();
         } catch (Exception e) {
             return response.message();
         }
-    }
-
-    /**
-     * Looks up the patient's current active visit on the server, if any - used by
-     * {@link #syncStartedVisit} to recover when it fails to create a new visit because the
-     * patient already has one ongoing there. Best-effort: any failure here is swallowed, since
-     * this already runs inside another method's own failure-handling path.
-     *
-     * @return the patient's active visit, or null if there isn't one (or the lookup itself failed)
-     */
-    private Visit findExistingActiveVisit(Patient patient) {
-        try {
-            Response<Results<Visit>> response = restApi.findActiveVisitsByPatientUuid(patient.getUuid(), representation).execute();
-            if (response.isSuccessful() && response.body() != null && !response.body().getResults().isEmpty()) {
-                return response.body().getResults().get(0);
-            }
-        } catch (Exception e) {
-            getLogger().e("Error checking for an existing active visit: " + e.getMessage());
-        }
-        return null;
-    }
-
-    /**
-     * Ends a patient's existing active visit found by {@link #findExistingActiveVisit}, so a
-     * locally-queued new visit can be created in its place. Does not go through the public
-     * {@link #endVisit} itself - that method also saves the visit into the local DAO by a known
-     * local id, which this "foreign" server visit (never previously known to this device) doesn't
-     * have - but does still complete whatever program-enrolment episode(s) it had open, via the
-     * same {@link #completeServiceEnrollments} as a normal end-visit, so a patient merged into
-     * mid-visit doesn't end up with a service enrollment that never got a completion date just
-     * because the visit that was carrying it got closed by this recovery path instead of a normal
-     * end-visit. Best-effort throughout: swallows its own failures, since this already runs inside
-     * another method's own failure-handling path.
-     *
-     * <p>Ends it just before the NEW visit's own start time, not "now" (real sync time) - the new
-     * visit was started earlier (offline, then queued until this reconnect), so ending the old one
-     * at "now" would still leave its [start, now] window overlapping the new visit's start time,
-     * and the server rejects that as "Visit.visitCannotOverlapAnotherVisitOfTheSamePatient" -
-     * confirmed via a real device log during testing.
-     *
-     * @param newVisitStartDatetime the locally-queued visit's own start time
-     *                              ({@link com.openmrs.android_sdk.utilities.DateUtils#OPEN_MRS_REQUEST_FORMAT}), used to
-     *                              pick a stop time for the old visit that can never overlap it
-     * @param patient               the patient both visits belong to - {@code existingActiveVisit}
-     *                              comes back from {@link #findExistingActiveVisit} without one
-     *                              (not part of that lookup's representation), but completing its
-     *                              enrolments needs the patient's uuid
-     * @return true if the visit was ended successfully, false otherwise
-     */
-    private boolean endExistingActiveVisit(Visit existingActiveVisit, String newVisitStartDatetime, Patient patient) {
-        try {
-            Long newVisitStartMillis = newVisitStartDatetime != null
-                    ? convertTime(newVisitStartDatetime, OPEN_MRS_REQUEST_FORMAT)
-                    : null;
-            long stopMillis = newVisitStartMillis != null
-                    ? newVisitStartMillis - 60000
-                    : System.currentTimeMillis();
-
-            Visit emptyVisitWithStopDate = new Visit();
-            String stopDatetime = convertTime(stopMillis, OPEN_MRS_REQUEST_FORMAT);
-            emptyVisitWithStopDate.setStopDatetime(stopDatetime);
-            Response<Visit> response = restApi.endVisitByUUID(existingActiveVisit.getUuid(), emptyVisitWithStopDate).execute();
-            if (response.isSuccessful()) {
-                getLogger().i("Ended existing active visit (UUID: " + existingActiveVisit.getUuid() + ") to make way for the locally-queued one.");
-                existingActiveVisit.setPatient(patient);
-                existingActiveVisit.setStopDatetime(stopDatetime);
-                completeServiceEnrollments(existingActiveVisit, stopDatetime);
-                return true;
-            }
-            getLogger().e("Failed to end existing active visit: " + describeError(response));
-        } catch (Exception e) {
-            getLogger().e("Error ending existing active visit: " + e.getMessage());
-        }
-        return false;
     }
 
     /**
