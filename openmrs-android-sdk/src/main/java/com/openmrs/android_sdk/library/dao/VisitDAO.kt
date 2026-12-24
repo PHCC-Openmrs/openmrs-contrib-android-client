@@ -94,6 +94,16 @@ class VisitDAO @Inject constructor() {
         }
     }
 
+    /**
+     * Records the uuid this device chose for a visit before it is first sent, so that the same
+     * uuid is used on every attempt - see [VisitEntity.getClientUuid].
+     *
+     * @return true if the visit was found and updated
+     */
+    fun setClientUuid(visitId: Long, clientUuid: String): Boolean {
+        return visitRoomDAO.setClientUuid(visitId, clientUuid) > 0
+    }
+
     private fun saveVisit(visit: Visit, patientID: Long): Long {
         val encounterDAO = EncounterDAO()
         visit.patient = PatientDAO().findPatientByID(patientID)

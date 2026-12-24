@@ -273,6 +273,7 @@ object AppDatabaseHelper {
         visit.startDatetime = visitEntity.startDate
         visit.stopDatetime = visitEntity.stopDate
         visit.attributes = deserializeVisitAttributes(visitEntity.attributes)
+        visit.clientUuid = visitEntity.clientUuid
         visit.encounters = EncounterDAO().findEncountersByVisitID(visitEntity.id)
         visit.patient = PatientDAO().findPatientByID(visitEntity.patientKeyID)
         return visit
@@ -290,6 +291,7 @@ object AppDatabaseHelper {
         visitEntity.isStartDate = visit.startDatetime
         visitEntity.stopDate = visit.stopDatetime
         visitEntity.attributes = serializeVisitAttributes(visit.attributes)
+        visitEntity.clientUuid = visit.clientUuid
         return visitEntity
     }
 

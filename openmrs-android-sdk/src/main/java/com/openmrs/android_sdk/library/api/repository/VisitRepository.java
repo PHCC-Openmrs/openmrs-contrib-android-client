@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.UUID;
 
 import retrofit2.Call;
 import retrofit2.Response;
@@ -355,8 +356,13 @@ public class VisitRepository extends BaseRepository {
         try {
             visit.setPatient(patient);
             ensureVisitType(visit);
+            // Sent under the uuid the device keeps for it, so that if the reply is lost the next
+            // sync recognises the visit on the server instead of creating it a second time.
+            if (!ensureClientUuid(visit)) {
+                return visit;
+            }
 
-            Response<Visit> response = restApi.startVisit(visit).execute();
+            Response<Visit> response = postUnderClientUuid(visit);
             if (response.isSuccessful() && response.body() != null) {
                 return saveSyncedVisit(response.body(), visit, patient);
             }
@@ -383,6 +389,10 @@ public class VisitRepository extends BaseRepository {
      *       reported as a conflict.</li>
      * </ol>
      *
+     * <p>The visit is created under a uuid the device chose and recorded beforehand. If an earlier
+     * sync's request reached the server but its reply was lost, the server already has the visit
+     * under that uuid; it is then taken as the synced visit instead of being created again.
+     *
      * <p>No visit on the server is ever closed or edited here. An earlier version closed the
      * patient's web visit to make room, which needed queue privileges, could not work for a web
      * visit started after the mobile one, and on a rejected request the server still saved part of
@@ -404,6 +414,10 @@ public class VisitRepository extends BaseRepository {
             if (parsedStartMs == null) {
                 return OfflineVisitSyncResult.conflict(OfflineVisitTiming.ConflictKind.UNREADABLE_START, visit.getStartDatetime());
             }
+            if (!ensureClientUuid(visit)) {
+                getLogger().e("Could not record visit " + visit.getId() + "'s own uuid on the device; will retry on the next sync");
+                return OfflineVisitSyncResult.pending("client uuid not saved");
+            }
             // Every time to the whole second, as the server stores them - see toWholeSecond.
             long startMs = OfflineVisitTiming.toWholeSecond(parsedStartMs);
             List<Encountercreate> forms = queuedFormsOfVisit(visit, patient);
@@ -416,13 +430,33 @@ public class VisitRepository extends BaseRepository {
                 return OfflineVisitSyncResult.synced();
             }
             String error = readError(response);
+
+            // Whatever the error, the visit may already be on the server: sent on an earlier sync
+            // that the server saved but whose reply never reached the device. Sent again, it is
+            // rejected - as overlapping itself, or as a duplicate of its own uuid - and must not be
+            // moved and saved a second time. It is recognised by the uuid this device gave it,
+            // never by its times, so no visit started on the web can be taken for it.
+            List<Visit> serverVisits;
+            try {
+                serverVisits = fetchServerVisits(patient);
+            } catch (IOException e) {
+                if (!isOverlapError(error)) {
+                    getLogger().e("Error syncing a visit, will retry on the next sync: " + error);
+                    return OfflineVisitSyncResult.pending(error);
+                }
+                throw e;
+            }
+            Visit ownVisit = findOwnVisit(visit, serverVisits);
+            if (ownVisit != null) {
+                return adoptOwnVisit(ownVisit, visit, patient, forms, startMs, stopMs);
+            }
             if (!isOverlapError(error)) {
                 getLogger().e("Error syncing a visit, will retry on the next sync: " + error);
                 return OfflineVisitSyncResult.pending(error);
             }
 
             OfflineVisitTiming.Placement placement = OfflineVisitTiming.placeBeforeFirstVisit(
-                    startMs, stopMs, fetchServerVisits(patient), OfflineVisitTiming.clinicTimeZone());
+                    startMs, stopMs, toServerVisitTimes(serverVisits), OfflineVisitTiming.clinicTimeZone());
             if (placement instanceof OfflineVisitTiming.Placement.Conflict) {
                 OfflineVisitTiming.ConflictKind kind = ((OfflineVisitTiming.Placement.Conflict) placement).getKind();
                 getLogger().e("Visit " + visit.getId() + " overlaps another visit and cannot be moved: " + kind);
@@ -469,7 +503,82 @@ public class VisitRepository extends BaseRepository {
     private Response<Visit> postClosedVisit(Visit visit, long startMs, long stopMs) throws IOException {
         visit.setStartDatetime(formatTime(startMs));
         visit.setStopDatetime(formatTime(stopMs));
-        return restApi.startVisit(visit).execute();
+        return postUnderClientUuid(visit);
+    }
+
+    /**
+     * Creates the visit on the server under the uuid this device chose for it. The uuid is set on
+     * the visit for this request only: locally, an empty uuid is what marks a visit as unsynced,
+     * so it must not linger if the request fails.
+     */
+    private Response<Visit> postUnderClientUuid(Visit visit) throws IOException {
+        String localUuid = visit.getUuid();
+        if (visit.getClientUuid() != null && !visit.getClientUuid().isEmpty()) {
+            visit.setUuid(visit.getClientUuid());
+        }
+        try {
+            return restApi.startVisit(visit).execute();
+        } finally {
+            visit.setUuid(localUuid);
+        }
+    }
+
+    /**
+     * Gives a visit that is about to be sent for the first time the uuid it will have on the
+     * server, and records it on the device first, so that every later attempt sends the same one.
+     *
+     * @return false if the uuid could not be recorded - the visit must not be sent then, or a
+     * lost reply could no longer be recognised
+     */
+    private boolean ensureClientUuid(Visit visit) {
+        if (visit.getClientUuid() != null && !visit.getClientUuid().isEmpty()) {
+            return true;
+        }
+        if (visit.getId() == null) {
+            return true; // not saved locally, so nothing to recognise later - send as before
+        }
+        String clientUuid = UUID.randomUUID().toString();
+        if (!visitDAO.setClientUuid(visit.getId(), clientUuid)) {
+            return false;
+        }
+        visit.setClientUuid(clientUuid);
+        return true;
+    }
+
+    /** The server's copy of this device's own visit, if the server has it - matched by uuid only. */
+    static Visit findOwnVisit(Visit visit, List<Visit> serverVisits) {
+        String clientUuid = visit.getClientUuid();
+        if (clientUuid == null || clientUuid.isEmpty()) {
+            return null;
+        }
+        for (Visit serverVisit : serverVisits) {
+            if (clientUuid.equals(serverVisit.getUuid())) {
+                return serverVisit;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Takes the server's copy of a visit this device already sent - the reply having been lost -
+     * as the synced visit, rather than creating it again. It may have been moved before the first
+     * visit of the day on that earlier attempt, so the forms and enrollments follow its times on
+     * the server.
+     */
+    private OfflineVisitSyncResult adoptOwnVisit(Visit ownVisit, Visit visit, Patient patient,
+                                                 List<Encountercreate> forms, long startMs, long stopMs) {
+        Long serverStart = DateUtils.convertTime(ownVisit.getStartDatetime());
+        Long serverStop = DateUtils.convertTime(ownVisit.getStopDatetime());
+        long newStartMs = serverStart != null ? OfflineVisitTiming.toWholeSecond(serverStart) : startMs;
+        long shiftMs = newStartMs - startMs;
+        long newStopMs = serverStop != null ? OfflineVisitTiming.toWholeSecond(serverStop) : stopMs + shiftMs;
+        getLogger().i("Visit " + visit.getId() + " was already on the server from an earlier sync ("
+                + formatTime(newStartMs) + " - " + formatTime(newStopMs) + "); not sending it again");
+        visit.setUuid(ownVisit.getUuid());
+        visit.setStartDatetime(formatTime(newStartMs));
+        visit.setStopDatetime(formatTime(newStopMs));
+        finishOfflineVisit(visit, visit, patient, forms, newStartMs, newStopMs, shiftMs);
+        return shiftMs == 0 ? OfflineVisitSyncResult.synced() : OfflineVisitSyncResult.moved();
     }
 
     /**
@@ -596,15 +705,21 @@ public class VisitRepository extends BaseRepository {
         return latest;
     }
 
-    /** All of the patient's visits on the server, ended ones included, as start/stop times. */
-    private List<OfflineVisitTiming.ServerVisit> fetchServerVisits(Patient patient) throws IOException {
+    /** The patient's visits on the server, ended ones included and voided ones not. */
+    private List<Visit> fetchServerVisits(Patient patient) throws IOException {
         Response<Results<Visit>> response = restApi.findAllVisitsByPatientUuid(
                 patient.getUuid(), "custom:(uuid,startDatetime,stopDatetime)").execute();
         if (!response.isSuccessful() || response.body() == null) {
             throw new IOException("Could not fetch the patient's visits: " + response.message());
         }
+        List<Visit> results = response.body().getResults();
+        return results != null ? results : new ArrayList<>();
+    }
+
+    /** The server's visits as start/stop times, for placing an overlapping visit before them. */
+    private static List<OfflineVisitTiming.ServerVisit> toServerVisitTimes(List<Visit> serverVisits) {
         List<OfflineVisitTiming.ServerVisit> visits = new ArrayList<>();
-        for (Visit serverVisit : response.body().getResults()) {
+        for (Visit serverVisit : serverVisits) {
             Long start = DateUtils.convertTime(serverVisit.getStartDatetime());
             if (start != null) {
                 visits.add(new OfflineVisitTiming.ServerVisit(start, DateUtils.convertTime(serverVisit.getStopDatetime())));

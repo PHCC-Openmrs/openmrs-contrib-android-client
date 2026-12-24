@@ -182,6 +182,7 @@ class VisitRepositoryTest {
         // startVisit persists through saveNewVisitLocally and unboxes the result to a long, so a
         // relaxed default would surface as Object-cannot-be-cast-to-Long.
         every { visitDAO.saveNewVisitLocally(any(), any()) } returns Observable.just(55L)
+        every { visitDAO.setClientUuid(any(), any()) } returns true
         visitRepository.visitDAO = visitDAO
 
         val patient: Patient = mockk(relaxed = true)
@@ -214,6 +215,7 @@ class VisitRepositoryTest {
         visitRepository.locationDAO = mockk(relaxed = true)
         val visitDAO: VisitDAO = mockk(relaxed = true)
         every { visitDAO.saveNewVisitLocally(any(), any()) } returns Observable.just(55L)
+        every { visitDAO.setClientUuid(any(), any()) } returns true
         visitRepository.visitDAO = visitDAO
         visitRepository.programEnrollmentRepository = mockk(relaxed = true)
 
@@ -352,12 +354,149 @@ class VisitRepositoryTest {
     @Test
     fun `syncOfflineVisit leaves the visit for the next sync on any other error`() {
         mockWebServer.enqueue(MockResponse().setResponseCode(500).setBody("Internal Server Error"))
+        mockWebServer.enqueue(MockResponse().setResponseCode(200).setBody(serverVisits()))
         val setup = offlineVisitSetup(start = "2026-11-25T13:00:00.000+0200", formAt = null, obsAt = null)
 
         val result = visitRepository.syncOfflineVisit(setup.visit, setup.patient)
 
         assertEquals(OfflineVisitSyncResult.Status.PENDING, result.status)
-        assertEquals(1, mockWebServer.requestCount)
+        assertEquals(2, mockWebServer.requestCount)
+        // The uuid is only lent to the request: locally the visit must still read as unsynced.
+        assertNull(setup.visit.uuid)
+        verify(exactly = 0) { setup.visitDAO.saveOrUpdate(any(), any()) }
+    }
+
+    @Test
+    fun `syncOfflineVisit leaves the visit for the next sync when the server cannot be reached for the lookup either`() {
+        mockWebServer.enqueue(MockResponse().setResponseCode(500).setBody("Internal Server Error"))
+        mockWebServer.enqueue(MockResponse().setResponseCode(500).setBody("Internal Server Error"))
+        val setup = offlineVisitSetup(start = "2026-11-25T13:00:00.000+0200", formAt = null, obsAt = null)
+
+        val result = visitRepository.syncOfflineVisit(setup.visit, setup.patient)
+
+        assertEquals(OfflineVisitSyncResult.Status.PENDING, result.status)
+        assertEquals("Internal Server Error", result.detail)
+    }
+
+    @Test
+    fun `syncOfflineVisit records the visit's own uuid on the device before sending it under that uuid`() {
+        enqueueMockResponse("mocked_responses/VisitRepository/GetVisit.json")
+        val setup = offlineVisitSetup(start = "2026-11-25T13:00:00.000+0200", formAt = null, obsAt = null)
+
+        visitRepository.syncOfflineVisit(setup.visit, setup.patient)
+
+        val recorded = slot<String>()
+        verify { setup.visitDAO.setClientUuid(7L, capture(recorded)) }
+        assertEquals(recorded.captured, sentVisit()["uuid"].asString)
+    }
+
+    @Test
+    fun `syncOfflineVisit sends a visit again under the uuid it was first given`() {
+        enqueueMockResponse("mocked_responses/VisitRepository/GetVisit.json")
+        val setup = offlineVisitSetup(start = "2026-11-25T13:00:00.000+0200", formAt = null, obsAt = null)
+        setup.visit.clientUuid = OWN_UUID
+
+        visitRepository.syncOfflineVisit(setup.visit, setup.patient)
+
+        assertEquals(OWN_UUID, sentVisit()["uuid"].asString)
+        verify(exactly = 0) { setup.visitDAO.setClientUuid(any(), any()) }
+    }
+
+    @Test
+    fun `syncOfflineVisit does not send a visit whose uuid could not be recorded`() {
+        val setup = offlineVisitSetup(start = "2026-11-25T13:00:00.000+0200", formAt = null, obsAt = null)
+        every { setup.visitDAO.setClientUuid(any(), any()) } returns false
+
+        val result = visitRepository.syncOfflineVisit(setup.visit, setup.patient)
+
+        assertEquals(OfflineVisitSyncResult.Status.PENDING, result.status)
+        assertEquals(0, mockWebServer.requestCount)
+    }
+
+    /**
+     * An earlier sync moved the visit to 8:29-8:59 and the server saved it, but the reply never
+     * arrived. Sent again it is rejected as an overlap; it must be recognised by its uuid and taken
+     * as it is on the server, not moved and saved a second time.
+     */
+    @Test
+    fun `syncOfflineVisit takes its own visit already on the server instead of creating a duplicate`() {
+        mockWebServer.enqueue(MockResponse().setResponseCode(400).setBody(OVERLAP_ERROR))
+        mockWebServer.enqueue(MockResponse().setResponseCode(200).setBody(serverVisitsWithUuids(
+            Triple(OWN_UUID, "2026-11-25T08:29:00.000+0200", "2026-11-25T08:59:00.000+0200"),
+            Triple("web-visit", "2026-11-25T09:00:00.000+0200", "2026-11-25T09:20:00.000+0200"),
+            Triple("web-visit-2", "2026-11-25T11:00:00.000+0200", null)
+        )))
+        val setup = offlineVisitSetup(start = "2026-11-25T13:00:00.000+0200", formAt = "2026-11-25T13:30:00.000+0200",
+            obsAt = "2026-11-25T13:30:00.000")
+        setup.visit.clientUuid = OWN_UUID
+
+        val result = visitRepository.syncOfflineVisit(setup.visit, setup.patient)
+
+        assertEquals(OfflineVisitSyncResult.Status.MOVED, result.status)
+        assertEquals(2, mockWebServer.requestCount) // the rejected create and the lookup - no second create
+        assertEquals(OWN_UUID, setup.form.visit)
+        assertEquals(millis("2026-11-25T08:59:00.000+0200"), millis(setup.form.encounterDatetime))
+        assertEquals(
+            org.joda.time.LocalDateTime.parse("2026-11-25T13:30:00.000").minusMinutes(4 * 60 + 31).toString(),
+            setup.form.observations[0].obsDatetime
+        )
+        val enrolled = slot<String>()
+        val completed = slot<String>()
+        verify { setup.enrollments.alignEnrollmentsWithVisit(7L, capture(enrolled), capture(completed)) }
+        assertEquals(millis("2026-11-25T08:29:00.000+0200"), millis(enrolled.captured))
+        assertEquals(millis("2026-11-25T08:59:00.000+0200"), millis(completed.captured))
+        val saved = slot<Visit>()
+        verify { setup.visitDAO.saveOrUpdate(capture(saved), 1L) }
+        assertEquals(OWN_UUID, saved.captured.uuid)
+        assertEquals(7L, saved.captured.id)
+    }
+
+    /** The server answers a create under a uuid it already has with a duplicate-key error. */
+    @Test
+    fun `syncOfflineVisit takes its own visit already on the server when rejected as a duplicate`() {
+        mockWebServer.enqueue(MockResponse().setResponseCode(500).setBody(
+            """{"error":{"message":"[could not execute statement => Duplicate entry '$OWN_UUID' for key 'uuid']"}}"""))
+        mockWebServer.enqueue(MockResponse().setResponseCode(200).setBody(serverVisitsWithUuids(
+            Triple(OWN_UUID, "2026-11-25T13:00:00.000+0200", "2026-11-25T13:10:00.000+0200")
+        )))
+        val setup = offlineVisitSetup(start = "2026-11-25T13:00:00.000+0200", formAt = "2026-11-25T13:10:00.000+0200",
+            obsAt = "2026-11-25T13:10:00.000")
+        setup.visit.clientUuid = OWN_UUID
+
+        val result = visitRepository.syncOfflineVisit(setup.visit, setup.patient)
+
+        assertEquals(OfflineVisitSyncResult.Status.SYNCED, result.status)
+        assertEquals(2, mockWebServer.requestCount)
+        assertEquals(OWN_UUID, setup.form.visit)
+        assertEquals(millis("2026-11-25T13:10:00.000+0200"), millis(setup.form.encounterDatetime))
+        assertEquals("2026-11-25T13:10:00.000", setup.form.observations[0].obsDatetime)
+    }
+
+    /**
+     * A web visit started at exactly the same second, even with the same end, is still someone
+     * else's visit: only the uuid identifies the device's own, so this one is moved as usual.
+     */
+    @Test
+    fun `syncOfflineVisit never takes a web visit at the same times for its own`() {
+        mockWebServer.enqueue(MockResponse().setResponseCode(400).setBody(OVERLAP_ERROR))
+        mockWebServer.enqueue(MockResponse().setResponseCode(200).setBody(serverVisitsWithUuids(
+            Triple("web-visit", "2026-11-25T13:00:00.000+0200", "2026-11-25T13:30:00.000+0200")
+        )))
+        enqueueMockResponse("mocked_responses/VisitRepository/GetVisit.json")
+        val setup = offlineVisitSetup(start = "2026-11-25T13:00:00.000+0200", formAt = "2026-11-25T13:30:00.000+0200",
+            obsAt = "2026-11-25T13:30:00.000")
+        setup.visit.clientUuid = OWN_UUID
+
+        val result = visitRepository.syncOfflineVisit(setup.visit, setup.patient)
+
+        assertEquals(OfflineVisitSyncResult.Status.MOVED, result.status)
+        assertEquals(3, mockWebServer.requestCount)
+        mockWebServer.takeRequest() // the rejected create
+        mockWebServer.takeRequest() // the lookup
+        val moved = sentVisit()
+        assertEquals(OWN_UUID, moved["uuid"].asString)
+        assertEquals(millis("2026-11-25T12:29:00.000+0200"), millis(moved["startDatetime"].asString))
+        assertEquals(millis("2026-11-25T12:59:00.000+0200"), millis(moved["stopDatetime"].asString))
     }
 
     @Test
@@ -410,6 +549,7 @@ class VisitRepositoryTest {
         }
         every { visitDAO.getVisitsByPatientID(1L) } returns Observable.just(listOf(downloadedWebVisit, visit))
         every { visitDAO.saveOrUpdate(any(), any()) } returns Observable.just(7L)
+        every { visitDAO.setClientUuid(any(), any()) } returns true
         visitRepository.visitDAO = visitDAO
 
         val form = Encountercreate().apply {
@@ -439,6 +579,13 @@ class VisitRepositoryTest {
     }
 
     private fun millis(dateTime: String?): Long? = DateUtils.convertTime(dateTime)
+
+    private fun serverVisitsWithUuids(vararg visits: Triple<String, String, String?>): String {
+        val results = visits.map { (uuid, start, stop) ->
+            """{"uuid":"$uuid","startDatetime":"$start","stopDatetime":${if (stop == null) "null" else "\"$stop\""}}"""
+        }
+        return """{"results":[${results.joinToString(",")}]}"""
+    }
 
     private fun serverVisits(vararg visits: Pair<String, String?>): String {
         val results = visits.mapIndexed { index, (start, stop) ->
@@ -571,6 +718,9 @@ class VisitRepositoryTest {
     }
 
     companion object {
+        /** The uuid a device chose for its visit before sending it. */
+        private const val OWN_UUID = "0f6e4b8a-3c1d-4e2f-9a7b-5c6d7e8f9a0b"
+
         /** How the server rejects a visit that overlaps another visit of the same patient. */
         private const val OVERLAP_ERROR = "{\"error\":{\"message\":\"Invalid Submission\",\"code\":\"webservices.rest.error.invalid.submission\",\"globalErrors\":[],\"fieldErrors\":{\"startDatetime\":[{\"code\":\"Visit.visitCannotOverlapAnotherVisitOfTheSamePatient\",\"message\":\"This visit overlaps with another visit of the same patient.\"}]}}}"
     }

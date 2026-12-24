@@ -159,4 +159,13 @@ interface VisitRoomDAO {
      */
     @Query("SELECT * FROM visits WHERE uuid IS NULL OR uuid = ''")
     fun getUnsyncedVisits(): Single<List<VisitEntity>>
+
+    /**
+     * Records the uuid this device chose for a visit before it is first sent - see
+     * [VisitEntity.getClientUuid].
+     *
+     * @return the number of visits updated
+     */
+    @Query("UPDATE visits SET client_uuid = :clientUuid WHERE _id = :visitId")
+    fun setClientUuid(visitId: Long, clientUuid: String): Int
 }
