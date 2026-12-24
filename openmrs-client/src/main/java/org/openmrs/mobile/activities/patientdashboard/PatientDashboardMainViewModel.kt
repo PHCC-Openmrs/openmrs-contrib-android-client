@@ -39,6 +39,13 @@ class PatientDashboardMainViewModel @Inject constructor(
      */
     val isPatientFound: Boolean get() = patient != null
 
+    /**
+     * Whether the patient is still on the device. Auto-delete removes a patient as soon as
+     * everything about them has synced - which can happen while this screen is open, e.g. a sync
+     * started from it - so it is checked again whenever the screen comes back.
+     */
+    fun isPatientStillOnDevice(): Boolean = patientDAO.findPatientByID(patientId) != null
+
     private var runningSyncs = 0
 
     fun deletePatient() {

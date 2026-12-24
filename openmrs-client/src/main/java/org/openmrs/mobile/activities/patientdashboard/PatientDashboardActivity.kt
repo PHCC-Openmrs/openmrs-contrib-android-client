@@ -268,6 +268,17 @@ class PatientDashboardActivity : ACBaseActivity() {
                 .apply { startActivity(this) }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Auto-delete may have removed the patient while this screen was open or in the
+        // background (once everything about them synced). Close instead of showing a patient that
+        // is no longer here; the tabs skip their own loading meanwhile rather than crash.
+        if (viewModel.isPatientFound && !viewModel.isPatientStillOnDevice()) {
+            ToastUtil.notify(R.string.patient_removed_after_sync)
+            finish()
+        }
+    }
+
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         super.onCreateOptionsMenu(menu)
         menuInflater.inflate(R.menu.patient_details_menu, menu)

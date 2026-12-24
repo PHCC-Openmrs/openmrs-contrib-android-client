@@ -143,7 +143,8 @@ class PatientVisitsFragment : BaseFragment() {
      * attributes rather than just confirming.
      */
     private fun showStartVisitStatus() {
-        if (viewModel.getPatient().isDeceased) {
+        val patient = viewModel.getPatient() ?: return
+        if (patient.isDeceased) {
             error(getString(R.string.cannot_start_visit_for_deceased))
         } else {
             viewModel.hasActiveVisit().observeOnce(viewLifecycleOwner, Observer { hasActiveVisit ->
@@ -160,7 +161,7 @@ class PatientVisitsFragment : BaseFragment() {
 
     private fun goToStartVisitForm() {
         Intent(activity, StartVisitActivity::class.java).apply {
-            putExtra(PATIENT_ID_BUNDLE, viewModel.getPatient().id)
+            putExtra(PATIENT_ID_BUNDLE, viewModel.getPatient()?.id ?: return)
             startActivity(this)
         }
     }

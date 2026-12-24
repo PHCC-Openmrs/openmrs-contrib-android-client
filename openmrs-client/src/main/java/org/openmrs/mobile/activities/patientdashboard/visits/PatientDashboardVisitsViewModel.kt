@@ -27,7 +27,13 @@ class PatientDashboardVisitsViewModel @Inject constructor(
 
     private val patientId: Long = savedStateHandle.get(PATIENT_ID_BUNDLE)!!
 
-    fun getPatient(): Patient = patientDAO.findPatientByID(patientId)
+    /**
+     * The patient, or null once it is no longer on the device - auto-delete removes a patient as
+     * soon as everything about them has synced, which can happen while this screen is open.
+     * PatientDashboardActivity closes itself when that happens; until it has, callers skip their
+     * work instead of crashing.
+     */
+    fun getPatient(): Patient? = patientDAO.findPatientByID(patientId)
 
     /**
      * Refreshes this patient's visits and shows them. The Visits tab previously only ever read
@@ -40,7 +46,7 @@ class PatientDashboardVisitsViewModel @Inject constructor(
      */
     fun fetchVisitsData() {
         setLoading(PatientVisitsFetching)
-        val patient = getPatient()
+        val patient = getPatient() ?: return
 
         val refreshFromServer: Observable<Unit> =
             if (NetworkUtils.isOnline() && !patient.uuid.isNullOrEmpty()) {

@@ -24,7 +24,13 @@ class PatientDashboardAllergyViewModel @Inject constructor(
 
     private val patientId: Long = savedStateHandle.get(PATIENT_ID_BUNDLE)!!
 
-    fun getPatient(): Patient = patientDAO.findPatientByID(patientId)
+    /**
+     * The patient, or null once it is no longer on the device - auto-delete removes a patient as
+     * soon as everything about them has synced, which can happen while this screen is open.
+     * PatientDashboardActivity closes itself when that happens; until it has, callers skip their
+     * work instead of crashing.
+     */
+    fun getPatient(): Patient? = patientDAO.findPatientByID(patientId)
 
     fun fetchAllergies() {
         setLoading(PatientAllergyFetching)
@@ -40,7 +46,12 @@ class PatientDashboardAllergyViewModel @Inject constructor(
     fun deleteAllergy(allergyUuid: String): LiveData<ResultType> {
         setLoading()
         val liveData = MutableLiveData<ResultType>()
-        addSubscription(allergyRepository.deleteAllergy(getPatient().uuid, allergyUuid)
+        val patientUuid = getPatient()?.uuid
+        if (patientUuid == null) {
+            liveData.value = ResultType.AllergyDeletionError
+            return liveData
+        }
+        addSubscription(allergyRepository.deleteAllergy(patientUuid, allergyUuid)
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe(
                         { deletionStatus -> liveData.value = deletionStatus },

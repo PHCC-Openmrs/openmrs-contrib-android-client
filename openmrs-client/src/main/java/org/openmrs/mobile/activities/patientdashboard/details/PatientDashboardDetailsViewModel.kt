@@ -20,8 +20,11 @@ class PatientDashboardDetailsViewModel @Inject constructor(
 
     fun fetchPatientData() {
         setLoading(PatientFetching)
-        val patient = patientDAO.findPatientByID(patientId)
-        if (patient != null) setContent(patient, PatientFetching)
-        else setError(IllegalStateException("Error fetching patient"), PatientFetching)
+        // A missing patient is not reported here: PatientDashboardActivity already closes itself
+        // with its own message when the patient is not on the device (on opening, and when it
+        // comes back after auto-delete removed the patient), and a second error toast from this
+        // tab would show alongside it.
+        val patient = patientDAO.findPatientByID(patientId) ?: return
+        setContent(patient, PatientFetching)
     }
 }
