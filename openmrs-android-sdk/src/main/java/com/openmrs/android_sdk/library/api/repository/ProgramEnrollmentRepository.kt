@@ -15,6 +15,7 @@ package com.openmrs.android_sdk.library.api.repository
 
 import com.openmrs.android_sdk.library.dao.PatientDAO
 import com.openmrs.android_sdk.library.dao.ProgramEnrollmentDAO
+import com.openmrs.android_sdk.library.dao.VisitDAO
 import com.openmrs.android_sdk.library.databases.entities.ProgramEnrollmentCreateEntity
 import com.openmrs.android_sdk.library.models.Patient
 import com.openmrs.android_sdk.library.models.ProgramEnrollment
@@ -43,7 +44,8 @@ import javax.inject.Singleton
 @Singleton
 class ProgramEnrollmentRepository @Inject constructor(
     private val programEnrollmentDAO: ProgramEnrollmentDAO,
-    private val patientDAO: PatientDAO
+    private val patientDAO: PatientDAO,
+    private val visitDAO: VisitDAO
 ) : BaseRepository() {
 
     /**
@@ -114,6 +116,29 @@ class ProgramEnrollmentRepository @Inject constructor(
     }
 
     /**
+     * Gives the episodes a visit opened that visit's final start and end, once an offline visit has
+     * reached the server: it is closed when synced, and may have been moved to make room for a
+     * visit started on the web. Only updates the local rows; [syncPendingEnrollments] pushes them
+     * (a create carries the completion with it, an episode already on the server is updated).
+     *
+     * @param visitId the local id of the visit
+     * @param dateEnrolled the visit's final start
+     * @param dateCompleted the visit's final end
+     */
+    fun alignEnrollmentsWithVisit(visitId: Long, dateEnrolled: String, dateCompleted: String) {
+        programEnrollmentDAO.getEnrollmentsByVisitId(visitId).forEach { enrollment ->
+            enrollment.dateEnrolled = dateEnrolled
+            enrollment.dateCompleted = dateCompleted
+            enrollment.completionSynced = false
+            try {
+                programEnrollmentDAO.updateEnrollment(enrollment)
+            } catch (e: Exception) {
+                logger.e("Could not update the service enrollment ${enrollment.id} for its synced visit", e)
+            }
+        }
+    }
+
+    /**
      * Pushes every episode that still owes the server a create or a completion. Safe to call
      * repeatedly - an episode whose patient is not synced yet stays queued for the next attempt.
      */
@@ -150,6 +175,10 @@ class ProgramEnrollmentRepository @Inject constructor(
         if (!NetworkUtils.isOnline()) return
         val patientUuid = patient?.uuid
         if (patient == null || !patient.isSynced || patientUuid.isNullOrEmpty()) return
+        // An episode belongs to its visit: send it only once that visit is on the server, with its
+        // final dates (see alignEnrollmentsWithVisit). Sent before, it would stay on the server
+        // even if the visit never got there.
+        if (!isVisitSynced(enrollment.visitId)) return
 
         try {
             if (enrollment.uuid.isNullOrEmpty()) {
@@ -191,6 +220,20 @@ class ProgramEnrollmentRepository @Inject constructor(
         } catch (e: Exception) {
             logger.e("Service enrollment will be retried when back online: " + e.message)
         }
+    }
+
+    /**
+     * Whether the episode's visit has reached the server. An episode with no visit, or whose visit
+     * is no longer on the device, is not held back.
+     */
+    private fun isVisitSynced(visitId: Long?): Boolean {
+        if (visitId == null) return true
+        val visit = try {
+            visitDAO.getVisitByID(visitId).toBlocking().first()
+        } catch (e: Exception) {
+            null
+        } ?: return true
+        return !visit.uuid.isNullOrEmpty()
     }
 
     /**

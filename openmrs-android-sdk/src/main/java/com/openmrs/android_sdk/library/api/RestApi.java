@@ -522,6 +522,18 @@ public interface RestApi {
                                                  @Query("v") String representation);
 
     /**
+     * Fetch all of a patient's visits, ended ones included - used to find the first visit of a
+     * day when an offline visit has to be placed before it.
+     *
+     * @param patientUUID    the patient uuid
+     * @param representation the representation
+     * @return the call
+     */
+    @GET("visit?includeInactive=true")
+    Call<Results<Visit>> findAllVisitsByPatientUuid(@Query("patient") String patientUUID,
+                                                    @Query("v") String representation);
+
+    /**
      * Get a Visit by visit uuid
      *
      * @param visitUuid the patient uuid

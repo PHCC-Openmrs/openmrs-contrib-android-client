@@ -11,22 +11,33 @@
 package org.openmrs.mobile.services;
 
 import javax.inject.Inject;
+import java.util.ArrayList;
 import java.util.List;
 
 import dagger.hilt.android.AndroidEntryPoint;
 import android.app.IntentService;
 import android.content.Intent;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 
+import com.openmrs.android_sdk.library.api.repository.OfflineVisitSyncResult;
 import com.openmrs.android_sdk.library.api.repository.VisitRepository;
 import com.openmrs.android_sdk.library.dao.VisitDAO;
 import com.openmrs.android_sdk.library.models.Patient;
 import com.openmrs.android_sdk.library.models.Visit;
 import com.openmrs.android_sdk.utilities.NetworkUtils;
+import com.openmrs.android_sdk.utilities.OfflineVisitTiming;
+import com.openmrs.android_sdk.utilities.ToastUtil;
+
+import org.openmrs.mobile.R;
 
 /**
  * Pushes visits that were started offline (or before their patient was synced) to the server,
  * once connectivity is back. Mirrors {@link PatientService} and {@link EncounterService}.
+ *
+ * <p>Each visit is closed as it is synced, and moved out of the way when it overlaps a visit
+ * started on the web - see {@link VisitRepository#syncOfflineVisit}.
  */
 @AndroidEntryPoint
 public class VisitService extends IntentService {
@@ -55,6 +66,7 @@ public class VisitService extends IntentService {
             }
 
             Log.i(VISIT_SERVICE_TAG, "Found " + unsyncedVisits.size() + " unsynced visit(s)");
+            List<String[]> conflicts = new ArrayList<>();
             for (Visit visit : unsyncedVisits) {
                 try {
                     Patient patient = visit.getPatient();
@@ -67,16 +79,47 @@ public class VisitService extends IntentService {
                         // resolved and the chain runs again.
                         continue;
                     }
-                    visitRepository.syncStartedVisit(visit, patient);
+                    OfflineVisitSyncResult result = visitRepository.syncOfflineVisit(visit, patient);
+                    if (result.getStatus() == OfflineVisitSyncResult.Status.CONFLICT) {
+                        String patientName = patient.getName() != null ? patient.getName().getNameString() : "ID " + patient.getId();
+                        conflicts.add(new String[]{patientName, describeConflict(result.getConflictKind())});
+                    }
                 } catch (Exception e) {
                     Log.e(VISIT_SERVICE_TAG, "Failed to sync visit " + visit.getId(), e);
                 }
+            }
+
+            // A visit in conflict stays on the device and is tried again on every sync, but it
+            // will not go through by itself - without this the user would never know.
+            if (!conflicts.isEmpty()) {
+                final int conflictCount = conflicts.size();
+                final String firstName = conflicts.get(0)[0];
+                final String firstReason = conflicts.get(0)[1];
+                // Posted to the main thread: a toast created on this service's worker thread,
+                // which ends as soon as it returns, never shows.
+                new Handler(Looper.getMainLooper()).post(() ->
+                        ToastUtil.error(R.string.visit_sync_conflict, conflictCount, firstName, firstReason));
             }
         } finally {
             // Chain straight into ProgramEnrollmentService (which in turn chains into
             // EncounterService), same reasoning as PatientService chaining into this service: one
             // trigger should cascade through the whole dependency chain.
             startService(new Intent(this, ProgramEnrollmentService.class));
+        }
+    }
+
+    private String describeConflict(OfflineVisitTiming.ConflictKind kind) {
+        if (kind == null) return getString(R.string.visit_sync_conflict_still_overlaps);
+        switch (kind) {
+            case UNREADABLE_START:
+                return getString(R.string.visit_sync_conflict_unreadable_start);
+            case NO_OTHER_VISIT_THAT_DAY:
+                return getString(R.string.visit_sync_conflict_no_other_visit);
+            case NO_ROOM_BEFORE_FIRST_VISIT:
+                return getString(R.string.visit_sync_conflict_no_room);
+            case STILL_OVERLAPS:
+            default:
+                return getString(R.string.visit_sync_conflict_still_overlaps);
         }
     }
 }
