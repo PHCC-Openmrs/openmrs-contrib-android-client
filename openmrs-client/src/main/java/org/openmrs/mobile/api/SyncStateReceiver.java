@@ -18,6 +18,7 @@ import com.openmrs.android_sdk.utilities.ToastUtil;
 
 import org.openmrs.mobile.R;
 import org.openmrs.mobile.services.PatientService;
+import org.openmrs.mobile.utilities.SyncProgress;
 
 public class SyncStateReceiver extends BroadcastReceiver {
     @Override
@@ -30,6 +31,9 @@ public class SyncStateReceiver extends BroadcastReceiver {
         // Starting VisitService/EncounterService here too would run them concurrently with (rather
         // than strictly after) their dependency's own sync, which is exactly the race that used to
         // cause duplicate patients/visits on the server.
+        // Ends in EncounterService, the last stage - until then the sync button can't switch
+        // sync off half-way through.
+        SyncProgress.started();
         Intent i = new Intent(context, PatientService.class);
         context.startService(i);
     }

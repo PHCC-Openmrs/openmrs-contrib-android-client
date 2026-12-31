@@ -17,8 +17,6 @@ import java.util.List;
 import dagger.hilt.android.AndroidEntryPoint;
 import android.app.IntentService;
 import android.content.Intent;
-import android.os.Handler;
-import android.os.Looper;
 import android.util.Log;
 
 import com.openmrs.android_sdk.library.api.repository.OfflineVisitSyncResult;
@@ -28,9 +26,11 @@ import com.openmrs.android_sdk.library.models.Patient;
 import com.openmrs.android_sdk.library.models.Visit;
 import com.openmrs.android_sdk.utilities.NetworkUtils;
 import com.openmrs.android_sdk.utilities.OfflineVisitTiming;
-import com.openmrs.android_sdk.utilities.ToastUtil;
 
 import org.openmrs.mobile.R;
+import org.openmrs.mobile.utilities.SyncModeManager;
+import org.openmrs.mobile.utilities.SyncProblemNotifier;
+import org.openmrs.mobile.utilities.SyncProgress;
 
 /**
  * Pushes visits that were started offline (or before their patient was synced) to the server,
@@ -47,6 +47,8 @@ public class VisitService extends IntentService {
     VisitRepository visitRepository;
     @Inject
     VisitDAO visitDAO;
+    @Inject
+    SyncModeManager syncModeManager;
 
     public VisitService() {
         super("Sync Visits");
@@ -68,6 +70,7 @@ public class VisitService extends IntentService {
             Log.i(VISIT_SERVICE_TAG, "Found " + unsyncedVisits.size() + " unsynced visit(s)");
             List<String[]> conflicts = new ArrayList<>();
             for (Visit visit : unsyncedVisits) {
+                SyncProgress.stillWorking();
                 try {
                     Patient patient = visit.getPatient();
                     if (patient == null || patient.getId() == null || !patient.isSynced()) {
@@ -81,6 +84,7 @@ public class VisitService extends IntentService {
                     }
                     OfflineVisitSyncResult result = visitRepository.syncOfflineVisit(visit, patient);
                     if (result.getStatus() == OfflineVisitSyncResult.Status.CONFLICT) {
+                        syncModeManager.visitInConflict(visit.getId());
                         String patientName = patient.getName() != null ? patient.getName().getNameString() : "ID " + patient.getId();
                         conflicts.add(new String[]{patientName, describeConflict(result.getConflictKind())});
                     }
@@ -95,10 +99,8 @@ public class VisitService extends IntentService {
                 final int conflictCount = conflicts.size();
                 final String firstName = conflicts.get(0)[0];
                 final String firstReason = conflicts.get(0)[1];
-                // Posted to the main thread: a toast created on this service's worker thread,
-                // which ends as soon as it returns, never shows.
-                new Handler(Looper.getMainLooper()).post(() ->
-                        ToastUtil.error(R.string.visit_sync_conflict, conflictCount, firstName, firstReason));
+                SyncProblemNotifier.show(this, getApplicationContext().getString(
+                        R.string.visit_sync_conflict, conflictCount, firstName, firstReason));
             }
         } finally {
             // Chain straight into ProgramEnrollmentService (which in turn chains into

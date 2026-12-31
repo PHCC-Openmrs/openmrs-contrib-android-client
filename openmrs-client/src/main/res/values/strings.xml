@@ -780,4 +780,7 @@
     <string name="visit_sync_conflict_no_room">it overlaps another visit, and there is no room for it before the patient\'s first visit of that day.</string>
     <string name="visit_sync_conflict_still_overlaps">it still overlaps another visit of the patient after being moved before their first visit of the day.</string>
     <string name="sync_completed_switched_offline">All data synced. Switched to offline mode.</string>
+    <string name="sync_in_progress_wait">Sync is in progress. Please wait until it finishes.</string>
+    <string name="sync_data_left_on_device">Data for %1$d patient(s) was not sent yet. It is kept on this device - tap sync to send it.</string>
+    <string name="sync_problem_title">Sync not complete</string>
 </resources>

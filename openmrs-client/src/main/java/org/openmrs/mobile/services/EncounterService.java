@@ -22,10 +22,10 @@ import com.openmrs.android_sdk.library.OpenmrsAndroid;
 import com.openmrs.android_sdk.library.api.repository.EncounterRepository;
 import com.openmrs.android_sdk.library.databases.AppDatabase;
 import com.openmrs.android_sdk.library.models.Encountercreate;
-import com.openmrs.android_sdk.library.models.ResultType;
 import com.openmrs.android_sdk.utilities.NetworkUtils;
 
 import org.openmrs.mobile.utilities.SyncModeManager;
+import org.openmrs.mobile.utilities.SyncProgress;
 
 /**
  * The type Encounter service.
@@ -48,17 +48,30 @@ public class EncounterService extends IntentService {
 
     @Override
     protected void onHandleIntent(Intent intent) {
-        if (!NetworkUtils.isOnline()) return;
+        try {
+            if (NetworkUtils.isOnline()) {
+                uploadQueuedForms();
+            }
+        } finally {
+            // The last stage of the PatientService -> VisitService -> ProgramEnrollmentService ->
+            // EncounterService chain, so this run of the sync is over - whether everything went
+            // up, something failed, or the network was lost on the way. The user is told what is
+            // left, and the app goes back to offline mode, its default for a logged-in user.
+            SyncProgress.finished();
+            syncModeManager.syncFinished(getApplicationContext());
+        }
+    }
 
+    private void uploadQueuedForms() {
         List<Encountercreate> encounterCreateList = AppDatabase.getDatabase(OpenmrsAndroid.getInstance().getApplicationContext())
                 .encounterCreateRoomDAO()
                 .getAllCreatedEncounters();
 
-        boolean allEncountersSynced = true;
         for (final Encountercreate encounterCreate : encounterCreateList) {
             if (encounterCreate.getSynced()) {
                 continue;
             }
+            SyncProgress.stillWorking();
             // Deliberately does not try to sync the encounter's visit here first: VisitService is
             // the sole owner of syncing a visit. Doing it here too would race with VisitService's
             // own attempt for the same visit (both running concurrently, unaware of each other)
@@ -66,23 +79,12 @@ public class EncounterService extends IntentService {
             // handles an unsynced visit gracefully by just queuing for the next reconnect.
             //
             // Waits for each upload (rather than fire-and-forget) so that, once this loop is done,
-            // it's known whether the whole sync chain succeeded - see below.
+            // what is still left to upload is known - see onHandleIntent.
             try {
-                ResultType result = encounterRepository.saveEncounter(encounterCreate).toBlocking().first();
-                if (result != ResultType.EncounterSubmissionSuccess) {
-                    allEncountersSynced = false;
-                }
+                encounterRepository.saveEncounter(encounterCreate).toBlocking().first();
             } catch (Exception e) {
-                allEncountersSynced = false;
                 Log.e(ENCOUNTER_SERVICE_TAG, "Failed to sync encounter " + encounterCreate.getId(), e);
             }
-        }
-
-        // The last stage of the PatientService -> VisitService -> ProgramEnrollmentService ->
-        // EncounterService chain: with everything uploaded the app goes back to offline mode,
-        // its default for a logged-in user.
-        if (allEncountersSynced) {
-            syncModeManager.switchOfflineIfFullySynced(getApplicationContext());
         }
     }
 }

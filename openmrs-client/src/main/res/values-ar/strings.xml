@@ -731,4 +731,7 @@
     <string name="visit_sync_conflict_no_room">تتداخل مع زيارة أخرى، ولا يوجد متسع لها قبل أول زيارة للمريض في ذلك اليوم.</string>
     <string name="visit_sync_conflict_still_overlaps">لا تزال تتداخل مع زيارة أخرى للمريض بعد نقلها إلى ما قبل أول زيارة له في ذلك اليوم.</string>
     <string name="sync_completed_switched_offline">تمت مزامنة جميع البيانات. تم التحويل إلى وضع عدم الاتصال.</string>
+    <string name="sync_in_progress_wait">المزامنة قيد التنفيذ. يرجى الانتظار حتى تنتهي.</string>
+    <string name="sync_data_left_on_device">لم يتم إرسال بيانات %1$d مريض بعد. وهي محفوظة على هذا الجهاز - اضغط على زر المزامنة لإرسالها.</string>
+    <string name="sync_problem_title">لم تكتمل المزامنة</string>
 </resources>

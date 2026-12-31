@@ -79,6 +79,8 @@ import org.openmrs.mobile.utilities.ForceClose;
 import org.openmrs.mobile.utilities.LanguageUtils;
 import org.openmrs.mobile.utilities.PrivilegeUtils;
 import org.openmrs.mobile.utilities.SyncModeManager;
+import org.openmrs.mobile.utilities.SyncProblemNotifier;
+import org.openmrs.mobile.utilities.SyncProgress;
 import org.openmrs.mobile.utilities.ThemeUtils;
 
 @AndroidEntryPoint
@@ -105,6 +107,15 @@ public abstract class ACBaseActivity extends AppCompatActivity {
         @Override
         public void onReceive(Context context, Intent intent) {
             invalidateOptionsMenu();
+        }
+    };
+    // What a sync left on the device and why (SyncProblemNotifier) - too long to read in a toast.
+    private AlertDialog syncProblemDialog;
+    private String syncProblemText;
+    private final BroadcastReceiver mSyncProblemReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            showSyncProblem(intent.getStringExtra(SyncProblemNotifier.EXTRA_MESSAGE));
         }
     };
     @Inject
@@ -191,6 +202,8 @@ public abstract class ACBaseActivity extends AppCompatActivity {
         }
         LocalBroadcastManager.getInstance(this).registerReceiver(mSyncStateChangedReceiver,
                 new IntentFilter(SyncModeManager.ACTION_SYNC_STATE_CHANGED));
+        LocalBroadcastManager.getInstance(this).registerReceiver(mSyncProblemReceiver,
+                new IntentFilter(SyncProblemNotifier.ACTION_SYNC_PROBLEM));
         ToastUtil.setAppVisible(true);
     }
 
@@ -198,6 +211,7 @@ public abstract class ACBaseActivity extends AppCompatActivity {
     protected void onPause() {
         unregisterReceiver(mPasswordChangedReceiver);
         LocalBroadcastManager.getInstance(this).unregisterReceiver(mSyncStateChangedReceiver);
+        LocalBroadcastManager.getInstance(this).unregisterReceiver(mSyncProblemReceiver);
         super.onPause();
         ToastUtil.setAppVisible(false);
     }
@@ -259,7 +273,11 @@ public abstract class ACBaseActivity extends AppCompatActivity {
                 return true;
             case R.id.syncbutton:
                 boolean syncState = OpenmrsAndroid.getSyncState();
-                if (syncState) {
+                if (syncState && SyncProgress.isRunning()) {
+                    // Switched off now, every upload still to come would be quietly skipped:
+                    // some patients synced and the rest left on the device.
+                    ToastUtil.showShortToast(getApplicationContext(), ToastUtil.ToastType.NOTICE, R.string.sync_in_progress_wait);
+                } else if (syncState) {
                     OpenmrsAndroid.setSyncState(false);
                     setSyncButtonState(false);
                     showNoInternetConnectionSnackbar();
@@ -441,6 +459,29 @@ public abstract class ACBaseActivity extends AppCompatActivity {
         this.startActivity(intent);
     }
 
+    /**
+     * Shows a sync problem until the user closes it. A sync can report more than one (some
+     * patients failed, and others still have data waiting): they are added to the box already
+     * open rather than stacked on top of it.
+     */
+    private void showSyncProblem(String message) {
+        if (message == null || isFinishing()) return;
+        if (syncProblemDialog != null && syncProblemDialog.isShowing()) {
+            syncProblemText = syncProblemText + "\n\n" + message;
+            syncProblemDialog.setMessage(syncProblemText);
+            return;
+        }
+        syncProblemText = message;
+        syncProblemDialog = new AlertDialog.Builder(this, R.style.AlertDialogTheme)
+                .setTitle(R.string.sync_problem_title)
+                .setMessage(syncProblemText)
+                .setPositiveButton(android.R.string.ok, null)
+                // Only OK closes it: a stray tap - often a second tap on the sync button - must
+                // not dismiss the message before it is read.
+                .setCancelable(false)
+                .show();
+    }
+
     public void showProgressDialog(int dialogMessageId) {
         showProgressDialog(getString(dialogMessageId));
     }
@@ -515,6 +556,9 @@ public abstract class ACBaseActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        if (syncProblemDialog != null) {
+            syncProblemDialog.dismiss();
+        }
         if (alertDialog != null && alertDialog.isShowing()) {
             alertDialog.cancel();
         }

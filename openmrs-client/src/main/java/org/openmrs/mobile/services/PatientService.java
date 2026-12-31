@@ -17,8 +17,6 @@ import java.util.List;
 import dagger.hilt.android.AndroidEntryPoint;
 import android.app.IntentService;
 import android.content.Intent;
-import android.os.Handler;
-import android.os.Looper;
 import android.util.Log;
 
 import com.google.gson.JsonArray;
@@ -29,9 +27,10 @@ import com.openmrs.android_sdk.library.api.repository.PatientRepository;
 import com.openmrs.android_sdk.library.dao.PatientDAO;
 import com.openmrs.android_sdk.library.models.Patient;
 import com.openmrs.android_sdk.utilities.NetworkUtils;
-import com.openmrs.android_sdk.utilities.ToastUtil;
 
 import org.openmrs.mobile.R;
+import org.openmrs.mobile.utilities.SyncProblemNotifier;
+import org.openmrs.mobile.utilities.SyncProgress;
 
 /**
  * Uploads patients registered offline. There is deliberately no "similar patient" check and no
@@ -74,6 +73,7 @@ public class PatientService extends IntentService {
             for (Patient patient : patientList) {
                 String patientName = (patient.getName() != null) ? patient.getName().getNameString() : "ID " + patient.getId();
                 Log.i(PATIENT_SERVICE_TAG, "Processing patient: " + patientName);
+                SyncProgress.stillWorking();
 
                 try {
                     patientRepository.syncPatient(patient).single().toBlocking().first();
@@ -89,10 +89,8 @@ public class PatientService extends IntentService {
                 final int failedCount = failures.size();
                 final String firstName = failures.get(0)[0];
                 final String firstReason = failures.get(0)[1];
-                // Posted to the main thread: this service's worker thread ends as soon as it
-                // returns, and a toast created on it never shows ("Handler ... on a dead thread").
-                new Handler(Looper.getMainLooper()).post(() ->
-                        ToastUtil.error(R.string.patient_sync_failed, failedCount, firstName, firstReason));
+                SyncProblemNotifier.show(this, getApplicationContext().getString(
+                        R.string.patient_sync_failed, failedCount, firstName, firstReason));
             }
         } finally {
             // Chain straight into VisitService so a single reconnect/manual-sync trigger cascades
