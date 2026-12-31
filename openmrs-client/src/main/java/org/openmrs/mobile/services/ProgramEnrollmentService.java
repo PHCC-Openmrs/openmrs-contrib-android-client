@@ -20,6 +20,8 @@ import android.util.Log;
 import com.openmrs.android_sdk.library.api.repository.ProgramEnrollmentRepository;
 import com.openmrs.android_sdk.utilities.NetworkUtils;
 
+import org.openmrs.mobile.utilities.SyncProgress;
+
 /**
  * Pushes the program-enrolment episodes that starting (and ending) a visit for a service opened
  * offline, once connectivity is back. Mirrors {@link VisitService}, and runs right after it in the
@@ -46,6 +48,7 @@ public class ProgramEnrollmentService extends IntentService {
                 Log.w(PROGRAM_ENROLLMENT_SERVICE_TAG, "No internet connection, sync postponed");
                 return;
             }
+            SyncProgress.stillWorking();
             programEnrollmentRepository.syncPendingEnrollments();
         } catch (Exception e) {
             Log.e(PROGRAM_ENROLLMENT_SERVICE_TAG, "Failed to sync program enrollments", e);
